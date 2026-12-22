@@ -1,0 +1,258 @@
+// Ticket files, read and written the same way as tickets.py (stand-up kit).
+// ticket.md: front matter only. conversation.md: dated entries of `Kind: text` lines, only added to.
+
+export const STATUSES = ["needs-feedback", "proposed", "testing", "doing", "planned", "todo", "blocked", "approved"];
+export const PRIORITIES = ["high", "medium", "low"];
+export const FIELDS = ["title", "status", "priority", "order", "depends_on", "spoken_summary", "created", "updated"];
+export const KINDS = ["Q", "Question", "Answer", "Request", "Note", "Result", "Try"];
+const KIND_RE = new RegExp(`^(?:- )?(${KINDS.join("|")}): (.*)$`);
+const ENTRY_RE = /^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \u00b7 (\w+) \u00b7 (\w+)\s*$/;
+const QUESTION_RE = /^(.*?)\s*\[([^[\]]*\|[^[\]]*)\]\s*(?:pick:\s*(.*?))?\s*(\bmulti)?\s*$/;
+export const CONV_HEAD = "# Conversation";
+
+// ---------------------------------------------------------------- front matter
+
+function parseValue(raw) {
+  raw = raw.trim();
+  if (raw.startsWith('"')) {
+    try { return JSON.parse(raw); } catch { return raw; }
+  }
+  if (raw.startsWith("[") && raw.endsWith("]")) {
+    return raw.slice(1, -1).split(",").map((p) => p.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+  }
+  if (raw.length > 1 && raw[0] === "'" && raw.at(-1) === "'") return raw.slice(1, -1).replace(/''/g, "'");
+  return raw;
+}
+
+export function parseTicket(text) {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const t = text.replace(/^\ufeff/, "").replace(/\r\n/g, "\n");
+  const m = t.match(/^---\n([\s\S]*?)\n---(?:\n|$)([\s\S]*)$/);
+  if (!m) throw new Error("no front matter between --- lines");
+  const head = {};
+  const order = [];
+  for (const ln of m[1].split("\n")) {
+    const km = ln.match(/^(\w+):(?:\s+(.*))?$/);
+    if (km) { head[km[1]] = parseValue(km[2] || ""); order.push(km[1]); }
+  }
+  return { head, order, body: m[2], eol };
+}
+
+function formatValue(key, value) {
+  if (Array.isArray(value)) return `[${value.join(", ")}]`;
+  value = String(value ?? "");
+  if (key === "spoken_summary" || (value && !/^\w[^"#:\\[\]]*$/.test(value))) return JSON.stringify(value);
+  return value;
+}
+
+export function writeTicket(t) {
+  const keys = [...FIELDS, ...t.order.filter((k) => !FIELDS.includes(k))];
+  const head = keys.filter((k) => k in t.head).map((k) => `${k}: ${formatValue(k, t.head[k])}`.trimEnd()).join("\n");
+  return `---\n${head}\n---\n${t.body}`.replace(/\n/g, t.eol);
+}
+
+export function dependsOn(head) {
+  const d = head.depends_on ?? [];
+  return Array.isArray(d) ? d : String(d).split(",").map((x) => x.trim()).filter(Boolean);
+}
+
+// ---------------------------------------------------------------- conversation
+
+/** Entries of conversation.md: [{at, who, where, lines: [[kind, text]]}]. */
+export function parseConversation(text) {
+  const entries = [];
+  let cur = null;
+  for (const ln of (text || "").replace(/\r\n/g, "\n").split("\n")) {
+    const em = ln.match(ENTRY_RE);
+    if (em) { cur = { at: em[1], who: em[2], where: em[3], lines: [] }; entries.push(cur); continue; }
+    const km = ln.match(KIND_RE);
+    if (km) {
+      if (!cur) { cur = { at: "", who: "", where: "", lines: [] }; entries.push(cur); }
+      cur.lines.push([km[1], km[2]]);
+    }
+  }
+  return entries;
+}
+
+/** The old Planning log bullets still inside ticket.md, as one entry (before `tickets.py migrate`). */
+export function legacyEntries(body) {
+  const lines = [];
+  for (const ln of (body || "").replace(/\r\n/g, "\n").split("\n")) {
+    const m = ln.match(/^- (Q|Question|Answer|Request|Note|Result|Try): (.*)$/);
+    if (m) lines.push([m[1], m[2]]);
+  }
+  return lines.length ? [{ at: "", who: "", where: "log", lines }] : [];
+}
+
+export function flat(entries) {
+  return entries.flatMap((e) => e.lines);
+}
+
+/** The last question with no answer or note after it. */
+export function openQuestion(entries) {
+  let q = "";
+  for (const [kind, text] of flat(entries)) {
+    if (kind === "Question") q = text;
+    else if (kind === "Answer" || kind === "Note") q = "";
+  }
+  return q;
+}
+
+export function parseQuestion(raw) {
+  const m = (raw || "").match(QUESTION_RE);
+  if (!m) return { text: raw || "", options: [], pick: "", multi: false };
+  return {
+    text: m[1],
+    options: m[2].split("|").map((o) => o.trim()).filter(Boolean),
+    pick: (m[3] || "").trim(),
+    multi: Boolean(m[4]),
+  };
+}
+
+export function proposalApproved(entries) {
+  return flat(entries).some(([k, x]) => k === "Answer" && x.trim().replace(/\.$/, "").toLowerCase() === "proposal approved");
+}
+
+export function last(entries, kind) {
+  const all = flat(entries).filter(([k]) => k === kind);
+  return all.length ? all.at(-1)[1] : "";
+}
+
+function pad(n) { return String(n).padStart(2, "0"); }
+
+export function stamp(date = new Date()) {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+export function today(date = new Date()) {
+  return stamp(date).slice(0, 10);
+}
+
+/** conversation.md text with one entry added at the end. */
+export function appendEntry(text, lines, { who = "maintainer", where = "board", date = new Date() } = {}) {
+  const eol = (text || "").includes("\r\n") ? "\r\n" : "\n";
+  const conv = (text || "").replace(/\r\n/g, "\n").replace(/\n+$/, "") || CONV_HEAD;
+  const body = lines.map((l) => l.split(/\s+/).join(" ").trim()).join("\n");
+  return `${conv}\n\n## ${stamp(date)} \u00b7 ${who} \u00b7 ${where}\n${body}\n`.replace(/\n/g, eol);
+}
+
+/** ticket.md text with fields changed and `updated` set to today. */
+export function setFields(text, fields, date = new Date()) {
+  const t = parseTicket(text);
+  Object.assign(t.head, fields, { updated: today(date) });
+  return writeTicket(t);
+}
+
+// ---------------------------------------------------------------- stages
+
+export const STAGES = [
+  ["ideas", "Ideas"],
+  ["proposal", "Proposal waiting"],
+  ["planning", "Planning"],
+  ["ready", "Ready to build"],
+  ["building", "Building"],
+  ["needs", "Needs you"],
+  ["testing", "Testing"],
+  ["blocked", "Blocked"],
+  ["done", "Done"],
+];
+
+export function stageOf(ticket) {
+  switch (ticket.status) {
+    case "todo": return "ideas";
+    case "proposed": return ticket.proposalApproved ? "planning" : "proposal";
+    case "planned": return "ready";
+    case "doing": return "building";
+    case "needs-feedback": return ticket.question ? "needs" : "building";
+    case "testing": return "testing";
+    case "blocked": return "blocked";
+    case "approved": case "archived": return "done";
+    default: return "blocked";
+  }
+}
+
+/** A ticket summary for the views, from its two files. */
+export function summarize({ repo, name, place, ticketText, conversationText, archived = false }) {
+  const t = parseTicket(ticketText);
+  const entries = [...legacyEntries(t.body), ...parseConversation(conversationText)];
+  const raw = openQuestion(entries);
+  const q = parseQuestion(raw);
+  const out = {
+    repo, name, place,
+    title: t.head.title || name,
+    status: archived ? "archived" : t.head.status || "",
+    priority: String(t.head.priority || "medium"),
+    order: t.head.order ?? "",
+    dependsOn: dependsOn(t.head),
+    spokenSummary: t.head.spoken_summary || "",
+    updated: t.head.updated || "",
+    entries,
+    rawQuestion: raw,
+    question: q.text,
+    options: q.options,
+    pick: q.pick,
+    multi: q.multi,
+    proposalApproved: proposalApproved(entries),
+    result: last(entries, "Result"),
+    try: last(entries, "Try"),
+  };
+  out.stage = stageOf(out);
+  return out;
+}
+
+export function sortKey(t) {
+  const pr = PRIORITIES.indexOf(t.priority);
+  const order = t.order === "" || isNaN(Number(t.order)) ? Infinity : Number(t.order);
+  return [pr < 0 ? 99 : pr, order, t.repo, t.name];
+}
+
+export function compare(a, b) {
+  const ka = sortKey(a), kb = sortKey(b);
+  for (let i = 0; i < ka.length; i++) {
+    if (ka[i] < kb[i]) return -1;
+    if (ka[i] > kb[i]) return 1;
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------- the review deck
+
+/** Cards that need the maintainer, in the order they are shown. */
+export function deckCards(tickets, hidden = new Set()) {
+  const kind = (t) =>
+    t.status === "proposed" && !t.proposalApproved ? "proposal"
+      : t.question && !["approved", "archived"].includes(t.status) ? "question"
+        : t.status === "testing" ? "testing" : null;
+  const rank = { question: 0, proposal: 1, testing: 2 };
+  return tickets
+    .map((t) => ({ ticket: t, kind: kind(t), key: `${t.repo}/${t.name}` }))
+    .filter((c) => c.kind && !hidden.has(c.key))
+    .sort((a, b) => rank[a.kind] - rank[b.kind] || compare(a.ticket, b.ticket));
+}
+
+/** What a right swipe does to a card: {fields?, lines?, label} or null (open the ticket instead). */
+export function rightSwipe(card) {
+  const t = card.ticket;
+  if (card.kind === "proposal") return { lines: ["Answer: Proposal approved"], label: "Proposal approved" };
+  if (card.kind === "question") return t.pick ? { lines: [`Answer: ${t.pick}`], label: `Answered: ${t.pick}` } : null;
+  if (card.kind === "testing") return { fields: { status: "approved" }, lines: ["Answer: Approved"], label: "Approved" };
+  return null;
+}
+
+/** The words read aloud for a card. */
+export function spoken(t) {
+  const parts = [t.title.replace(/\.$/, "") + "."];
+  if (t.spokenSummary) parts.push(t.spokenSummary);
+  if (t.question) {
+    parts.push(t.question);
+    if (t.options.length) {
+      const o = t.options;
+      parts.push((o.length > 1 ? `${o.slice(0, -1).join(", ")}, or ${o.at(-1)}` : o[0]) + ".");
+      if (t.multi) parts.push("Any of them.");
+      if (t.pick) parts.push(`Claude's pick: ${t.pick}.`);
+    }
+  } else if (t.status === "testing" && t.try) {
+    parts.push(`To try: ${t.try}`);
+  }
+  return parts.join(" ");
+}

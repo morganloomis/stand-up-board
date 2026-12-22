@@ -1,0 +1,121 @@
+// A small GitHub REST client for the board. The token is only ever sent to api.github.com.
+const API = "https://api.github.com";
+
+export class GitHubError extends Error {
+  constructor(status, message) { super(message); this.status = status; }
+}
+
+function b64decode(b64) {
+  const bin = atob(b64.replace(/\s/g, ""));
+  return new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+}
+
+function b64encode(text) {
+  const bytes = new TextEncoder().encode(text);
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+export class GitHub {
+  constructor(token, { fetchImpl = (...a) => fetch(...a), blobCache = new Map() } = {}) {
+    this.token = token;
+    this.fetch = fetchImpl;
+    this.blobs = blobCache;            // sha -> text; a blob never changes, so it never goes stale
+    this.expires = null;               // the token's expiry, when GitHub tells us
+    this.rate = null;
+  }
+
+  async request(path, { method = "GET", body, allow404 = false } = {}) {
+    const res = await this.fetch(API + path, {
+      method,
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${this.token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      body: body ? JSON.stringify(body) : undefined,
+      cache: "no-store",
+    });
+    const exp = res.headers.get("github-authentication-token-expiration");
+    if (exp) this.expires = new Date(exp.replace(" UTC", "Z").replace(" ", "T"));
+    const left = res.headers.get("x-ratelimit-remaining");
+    if (left) this.rate = Number(left);
+    if (allow404 && res.status === 404) return null;
+    if (!res.ok) {
+      let msg = res.statusText;
+      try { msg = (await res.json()).message || msg; } catch { /* not JSON */ }
+      throw new GitHubError(res.status, msg);
+    }
+    return res.status === 204 ? null : res.json();
+  }
+
+  async user() { return this.request("/user"); }
+
+  /** Every repo the token can read, newest push first. */
+  async repos() {
+    const out = [];
+    for (let page = 1; page < 20; page++) {
+      const batch = await this.request(`/user/repos?per_page=100&page=${page}&sort=pushed`);
+      out.push(...batch);
+      if (batch.length < 100) break;
+    }
+    return out;
+  }
+
+  /** Whole tree of a branch: [{path, sha, type}]. */
+  async tree(owner, repo, branch) {
+    const t = await this.request(`/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`, { allow404: true });
+    return t ? t.tree : [];
+  }
+
+  async blob(owner, repo, sha) {
+    if (this.blobs.has(sha)) return this.blobs.get(sha);
+    const b = await this.request(`/repos/${owner}/${repo}/git/blobs/${sha}`);
+    const text = b64decode(b.content);
+    this.blobs.set(sha, text);
+    return text;
+  }
+
+  /** {text, sha} of a file on a branch, or null when it is missing. */
+  async file(owner, repo, path, branch) {
+    const f = await this.request(`/repos/${owner}/${repo}/contents/${encodePath(path)}?ref=${encodeURIComponent(branch)}`, { allow404: true });
+    if (!f) return null;
+    return { text: b64decode(f.content), sha: f.sha };
+  }
+
+  async put(owner, repo, path, branch, text, sha, message) {
+    const r = await this.request(`/repos/${owner}/${repo}/contents/${encodePath(path)}`, {
+      method: "PUT",
+      body: { message, content: b64encode(text), branch, ...(sha ? { sha } : {}) },
+    });
+    this.blobs.set(r.content.sha, text);
+    return r.content.sha;
+  }
+
+  /**
+   * Change one file: read it, apply change(text) -> text, write it with the SHA just read.
+   * If someone wrote first (409), read again and retry once; then give up.
+   */
+  async update(owner, repo, path, branch, change, message) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const cur = await this.file(owner, repo, path, branch);
+      const next = change(cur ? cur.text : null);
+      if (cur && next === cur.text) return cur.sha;
+      try {
+        return await this.put(owner, repo, path, branch, next, cur && cur.sha, message);
+      } catch (e) {
+        if (attempt === 0 && (e.status === 409 || e.status === 422)) continue;
+        throw e;
+      }
+    }
+    throw new GitHubError(409, "someone else changed it at the same moment");
+  }
+}
+
+function encodePath(path) {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
+export { b64decode, b64encode };
