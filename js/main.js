@@ -1,7 +1,8 @@
-// The stand-up board: every installed repo's tickets, a review deck, answers and approvals.
+// The stand-up board: choose a project, then its tickets, review deck, answers and open pull requests.
 import { GitHub } from "./github.js";
 import { settings, saveSnapshot, loadSnapshot, BlobCache } from "./store.js";
-import { loadBoard, loadArtifacts, act } from "./data.js";
+import { loadBoard, loadArtifacts, loadPulls, act } from "./data.js";
+import { parseRoute, hashOf, projectHash, ticketHash } from "./routes.js";
 import {
   STAGES, PRIORITIES, compare, deckCards, rightSwipe, spoken, stamp,
   openQuestion, parseQuestion, proposalApproved, stageOf, last,
@@ -10,7 +11,11 @@ import { renderMarkdown } from "./md.js";
 
 const UNDO_MS = 5000;
 const $app = document.getElementById("app");
-const state = { gh: null, data: null, offline: false, loading: false, filters: { repo: "", priority: "" }, hidden: new Set(), pending: null };
+const TOKENS = "https://github.com/settings/personal-access-tokens";
+const state = {
+  gh: null, data: null, offline: false, loading: false, priority: "", hidden: new Set(), pending: null,
+  route: { screen: "projects" }, deck: "", dragging: false, pulls: new Map(), acted: new Map(), problem: "",
+};
 const blobs = new BlobCache();
 
 // ---------------------------------------------------------------- tiny DOM helper
@@ -42,47 +47,105 @@ function speak(t) {
   speechSynthesis.speak(new SpeechSynthesisUtterance(spoken(t)));
 }
 
-const repoOf = (t) => state.data.repos.find((r) => r.full === t.repo);
-const projectOf = (t) => (repoOf(t) || {}).project || t.repo;
+const repoNamed = (full) => state.data && state.data.repos.find((r) => r.full === full);
+const repoOf = (t) => repoNamed(t.repo);
 const key = (t) => `${t.repo}/${t.name}`;
-const ticketByKey = (k) => state.data.tickets.find((t) => key(t) === k);
+const ticketsOf = (full) => state.data.tickets.filter((t) => t.repo === full);
+/** How many of a project's tickets need the maintainer; null until they have been read. */
+const needs = (repo) => (repo.read === false ? null : deckCards(ticketsOf(repo.full)).length);
 
 // ---------------------------------------------------------------- loading
 
 async function refresh({ quiet = false } = {}) {
   if (!settings.token) return route();
+  if (state.loading) return;
   state.loading = true;
-  if (!quiet) render(h("p", { class: "muted center", text: "Reading your repos\u2026" }));
+  state.problem = "";
+  const gh = state.gh = state.gh || new GitHub(settings.token, { blobCache: blobs });
+  const began = Date.now();
+  const first = state.route.repo || settings.project;
+  if (!quiet || !state.data) route();
+  const data = () => (state.data = state.data || { repos: [], tickets: [], errors: [], at: "" });
+  const put = (repo) => { data().repos = [...data().repos.filter((r) => r.full !== repo.full), repo].sort((a, b) => a.project.localeCompare(b.project)); };
+  const current = () => state.gh === gh;      // a new token, or forgetting it, ends this read
   try {
-    state.gh = state.gh || new GitHub(settings.token, { blobCache: blobs });
-    const data = await loadBoard(state.gh);
+    const got = await loadBoard(gh, {
+      first,
+      onFound: (repo) => {
+        if (!current()) return;
+        const had = repoNamed(repo.full);
+        put({ ...repo, read: had ? had.read !== false : false });
+        landed(repo.full);
+      },
+      onRead: ({ repo, tickets }) => {
+        if (!current()) return;
+        put({ ...repo, read: true });
+        // something saved here while this repo was being read is newer than what was read
+        if ((state.acted.get(repo.full) || 0) < began) data().tickets = [...data().tickets.filter((t) => t.repo !== repo.full), ...tickets];
+        landed(repo.full);
+      },
+    });
+    if (!current()) return;
+    const known = new Set([...got.repos.map((r) => r.full), ...got.failed]);
+    data().repos = data().repos.filter((r) => known.has(r.full));
+    data().tickets = data().tickets.filter((t) => known.has(t.repo));
+    Object.assign(data(), { errors: got.errors, failed: got.failed, at: new Date().toISOString() });
     blobs.save();
-    state.data = { ...data, at: new Date().toISOString() };
     state.offline = false;
     saveSnapshot(state.data);
-    if (data.errors.length) toast(`${data.errors.length} file${data.errors.length > 1 ? "s" : ""} could not be read.`);
+    if (got.errors.length) toast(`${got.errors.length} file${got.errors.length > 1 ? "s" : ""} could not be read.`);
   } catch (e) {
+    if (!current()) return;
     const snap = loadSnapshot();
     if (e.status === 401) { toast("GitHub didn't accept the token. Paste a new one."); location.hash = "#/settings"; }
     else if (snap) { state.data = snap; state.offline = true; toast("Offline: showing the last read."); }
-    else toast(`Couldn't read GitHub: ${e.message}`);
+    else state.problem = `Couldn't read GitHub: ${e.message}`;
   } finally {
-    state.loading = false;
+    if (current()) state.loading = false;
   }
-  route();
+  redraw();
+}
+
+/** Something new was read: draw it where it shows, and leave the rest of the screen alone. */
+function landed(full) {
+  if (state.route.screen === "projects" || state.route.repo === full) redraw();
+  else refreshNav();
+}
+
+/** Draw again, unless that would wipe words being typed or a card being dragged. */
+function redraw() {
+  const typing = [...$app.querySelectorAll("textarea")].some((t) => t.value.trim() || t === document.activeElement);
+  if (typing || state.dragging || state.route.screen === "settings") refreshNav();
+  else route();
 }
 
 // ---------------------------------------------------------------- frame
 
+const TABS = [
+  { id: "tickets", label: "Tickets", draw: renderTickets, also: ["review"] },
+  { id: "prs", label: "Open PRs", draw: renderPulls },
+];
+
 function nav() {
-  const here = location.hash || "#/board";
-  const deckCount = state.data ? deckCards(state.data.tickets).length : 0;
-  const link = (href, label) => h("a", { href, class: here.startsWith(href) ? "on" : "" }, label);
-  return h("nav", {},
-    link("#/board", "Board"),
-    link("#/review", deckCount ? `Review (${deckCount})` : "Review"),
-    link("#/settings", "Settings"),
-    h("button", { class: "icon", title: "Read again", "aria-label": "Read again", onclick: () => refresh(), text: "\u21bb" }));
+  const r = state.route;
+  const repo = r.screen === "project" ? repoNamed(r.repo) : null;
+  const elsewhere = state.data ? state.data.repos.some((x) => x.full !== r.repo && needs(x) > 0) : false;
+  const top = h("div", { class: "bar" },
+    repo ? h("a", { href: "#/projects", class: "project", "aria-label": `${repo.project}. All projects${elsewhere ? ", another one needs you" : ""}` },
+      h("span", { "aria-hidden": "true", text: "\u2039 " }), h("span", { class: "name", text: repo.project }), elsewhere ? h("span", { class: "dot" }) : null)
+      : h("a", { href: "#/projects", class: "project" }, h("span", { class: "name", text: r.screen === "settings" ? "\u2039 Projects" : "stand-up" })),
+    h("a", { href: "#/settings", class: r.screen === "settings" ? "on" : "", "aria-current": r.screen === "settings" ? "page" : null, text: "Settings" }),
+    h("button", { class: "icon", title: "Read again", "aria-label": "Read again", onclick: () => { state.pulls.clear(); refresh(); if (state.route.tab === "prs") route(); }, text: "\u21bb" }));
+  const tabs = repo && h("div", { class: "tabs" }, ...TABS.map((t) => {
+    const on = t.id === r.tab || (t.also || []).includes(r.tab);
+    return h("a", { href: projectHash(repo.full, t.id), class: on ? "on" : "", "aria-current": on ? "page" : null, text: t.label });
+  }));
+  return h("nav", {}, top, tabs);
+}
+
+function refreshNav() {
+  const old = $app.querySelector("nav");
+  if (old) old.replaceWith(nav());
 }
 
 function banners() {
@@ -101,16 +164,42 @@ function render(...content) {
 }
 
 function route() {
-  const hash = location.hash || "#/board";
-  if (!settings.token || hash.startsWith("#/settings")) return renderSettings();
-  if (!state.data) return state.loading ? null : refresh();
-  if (hash.startsWith("#/review")) return renderDeck();
-  const m = hash.match(/^#\/t\/([^/]+(?:\/[^/]+)?)\/([a-z0-9-]+)$/);
-  if (m) return renderTicket(`${decodeURIComponent(m[1])}/${m[2]}`);
-  return renderBoard();
+  const was = state.route;
+  let r = parseRoute(location.hash, settings.project);
+  if (!settings.token) r = { screen: "settings" };
+  if (r.screen === "project" && r.tab !== "review" && !TABS.some((t) => t.id === r.tab)) r.tab = "tickets";
+  state.route = r;
+  if (state.pending && (r.screen !== "project" || r.repo !== state.pending.repo)) state.pending.fire();
+  if (r.tab !== "review" || r.ticket) state.deck = "";
+  if (r.screen === "settings") return was.screen === "settings" && $app.querySelector("#token") ? refreshNav() : renderSettings();
+  const again = h("div", { class: "center" }, h("button", { class: "primary", text: "Try again", onclick: () => refresh() }));
+  if (!state.data && !state.loading) return state.problem ? render(h("p", { class: "center", text: state.problem }), again) : refresh();
+  if (r.screen === "projects") return renderProjects();
+  const repo = repoNamed(r.repo);
+  if (!repo || (repo.read === false && state.loading)) {
+    if (state.loading) return render(h("p", { class: "muted center", text: "Reading your tickets\u2026" }));
+    if (!repo && (state.data.failed || []).includes(r.repo)) return render(h("p", { class: "center", text: "This project couldn't be read." }), again);
+    if (!repo) {                      // gone, or the token can't read it any more
+      if (settings.project === r.repo) settings.project = "";
+      history.replaceState(null, "", "#/projects");
+      toast("This token can't read that project.");
+      return route();
+    }
+  }
+  settings.project = r.repo;
+  if (location.hash !== hashOf(r)) history.replaceState(null, "", hashOf(r));
+  if (r.ticket) return renderTicket(repo, r.ticket);
+  if (r.tab === "review") return renderDeck(repo);
+  return TABS.find((t) => t.id === r.tab).draw(repo);
 }
 
 // ---------------------------------------------------------------- settings
+
+function startOver() {
+  Object.assign(state, { gh: null, data: null, loading: false, offline: false, problem: "" });
+  state.pulls.clear();
+  blobs.clear();
+}
 
 function renderSettings() {
   const input = h("input", { type: "password", id: "token", autocomplete: "off", spellcheck: "false", placeholder: "github_pat_\u2026", value: settings.token });
@@ -123,18 +212,20 @@ function renderSettings() {
       h("a", { href: "https://github.com/settings/personal-access-tokens/new", target: "_blank", rel: "noopener noreferrer", text: "GitHub, Settings, Fine-grained tokens" }), "."),
     h("ul", {},
       h("li", { text: "Repository access: only the repos with stand-up installed." }),
-      h("li", { text: "Permissions: Contents, read and write. Metadata, read-only (added for you)." })),
+      h("li", { text: "Permissions: Contents, read and write. Pull requests, read-only. Metadata, read-only (added for you)." })),
+    h("p", {}, "To change a token you already have, open it under ", h("a", { href: TOKENS, target: "_blank", rel: "noopener noreferrer", text: "your fine-grained tokens" }), "."),
     h("label", { for: "token", text: "Token" }), input,
     h("label", { for: "expires", text: "Expires on (optional, for a reminder)" }), exp,
     h("div", { class: "row" },
       h("button", { class: "primary", text: "Save", onclick: () => {
         settings.token = input.value; settings.expires = exp.value;
-        state.gh = null; state.data = null;
+        startOver();
         if (!settings.token) return toast("Paste a token first.");
-        location.hash = "#/board"; refresh();
+        location.hash = settings.project ? projectHash(settings.project) : "#/projects";
+        route();
       } }),
       h("button", { text: "Forget this device's token", onclick: () => {
-        settings.forget(); state.gh = null; state.data = null; input.value = ""; exp.value = "";
+        settings.forget(); startOver(); input.value = ""; exp.value = "";
         toast("The token and the saved tickets are gone from this device.");
       } })),
     who,
@@ -142,37 +233,103 @@ function renderSettings() {
   );
 }
 
-// ---------------------------------------------------------------- board
+// ---------------------------------------------------------------- projects
+
+function renderProjects() {
+  const { repos } = state.data || { repos: [] };
+  if (!repos.length) {
+    if (state.loading) return render(h("p", { class: "muted center", text: "Looking for your projects\u2026" }));
+    return render(h("p", { class: "center", text: "No repos with stand-up installed are visible to this token." }),
+      h("p", { class: "muted center", text: "A repo shows here once it has .stand-up.yaml and the token can read it." }), tokenLine());
+  }
+  render(h("h1", { text: "Projects" }), h("div", { class: "projects" }, ...repos.map((r) => {
+    const n = needs(r);
+    const what = n == null ? "Not read yet" : n ? `${n} need${n === 1 ? "s" : ""} you` : "Nothing needs you";
+    return h("a", { class: "card", href: projectHash(r.full) }, h("span", { class: "title", text: r.project }),
+      h("span", { class: n ? "chip ask" : "muted small", "aria-label": what, text: n == null ? "\u2013" : what }));
+  })), state.loading ? h("p", { class: "muted small", text: "Still reading\u2026" }) : tokenLine());
+}
+
+function tokenLine() {
+  return h("p", { class: "muted small" }, "Only repos picked for the board's token show here. ",
+    h("a", { href: TOKENS, target: "_blank", rel: "noopener noreferrer", text: "Change which on GitHub" }), ".");
+}
+
+// ---------------------------------------------------------------- tickets
 
 function card(t, { compact = false } = {}) {
   const chips = [h("span", { class: `chip ${t.priority}`, text: t.priority })];
   if (t.question) chips.push(h("span", { class: "chip ask", text: "question" }));
-  return h("a", { class: "card", href: `#/t/${encodeURIComponent(t.repo)}/${t.name}` },
-    h("div", { class: "meta" }, h("span", { class: "repo", text: projectOf(t) }), ...chips),
+  return h("a", { class: "card", href: ticketHash(t.repo, t.name) },
+    h("div", { class: "meta" }, ...chips),
     h("div", { class: "title", text: t.title }),
     !compact && t.spokenSummary ? h("div", { class: "summary", text: t.spokenSummary }) : null);
 }
 
-function renderBoard() {
-  const { repo, priority } = state.filters;
-  const list = state.data.tickets.filter((t) => (!repo || t.repo === repo) && (!priority || t.priority === priority));
-  const repoSel = h("select", { "aria-label": "Repo", onchange: (e) => { state.filters.repo = e.target.value; renderBoard(); } },
-    h("option", { value: "", text: "All repos" }),
-    ...state.data.repos.map((r) => h("option", { value: r.full, text: r.project, selected: r.full === repo })));
-  const prSel = h("select", { "aria-label": "Priority", onchange: (e) => { state.filters.priority = e.target.value; renderBoard(); } },
+function renderTickets(repo) {
+  const all = ticketsOf(repo.full);
+  const list = all.filter((t) => !state.priority || t.priority === state.priority);
+  const prSel = h("select", { "aria-label": "Priority", onchange: (e) => { state.priority = e.target.value; route(); } },
     h("option", { value: "", text: "Any priority" }),
-    ...PRIORITIES.map((p) => h("option", { value: p, text: p, selected: p === priority })));
+    ...PRIORITIES.map((p) => h("option", { value: p, text: p, selected: p === state.priority })));
+  const n = deckCards(all).length;
   const cols = STAGES.map(([id, label]) => {
     const ts = list.filter((t) => t.stage === id).sort(compare);
     if (!ts.length && ["blocked", "planning"].includes(id)) return null;
     return h("section", { class: `col ${id}` }, h("h2", {}, label, h("span", { class: "count", text: ts.length ? ` ${ts.length}` : "" })),
       ...ts.map((t) => card(t, { compact: id === "done" })));
   });
-  if (!state.data.repos.length) {
-    return render(h("p", { class: "center", text: "No repos with stand-up installed are visible to this token." }),
-      h("p", { class: "muted center", text: "A repo shows here once it has .stand-up.yaml and the token can read it." }));
-  }
-  render(h("div", { class: "filters" }, repoSel, prSel), h("div", { class: "columns" }, ...cols));
+  render(h("div", { class: "filters" }, h("a", { class: n ? "button primary" : "button", href: projectHash(repo.full, "review"), text: n ? `Review (${n})` : "Review" }), prSel),
+    all.length ? h("div", { class: "columns" }, ...cols)
+      : h("p", { class: "muted center", text: repo.read === false ? "This project couldn't be read. Try Read again." : "No tickets yet." }));
+}
+
+// ---------------------------------------------------------------- open pull requests
+
+function changed(iso) {
+  const at = new Date(iso);
+  if (!iso || isNaN(at)) return "";
+  const day = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const days = Math.round((day(new Date()) - day(at)) / 864e5);
+  if (days <= 0) return "Changed today";
+  if (days === 1) return "Changed yesterday";
+  return days < 14 ? `Changed ${days} days ago` : `Changed ${at.toLocaleDateString()}`;
+}
+
+/** GitHub said no for want of a permission, as opposed to being busy or out of reach. */
+const refused = (e) => (e.status === 403 && !/rate limit/i.test(e.message)) || e.status === 404;
+
+function renderPulls(repo) {
+  const had = state.pulls.get(repo.full);
+  render(h("h1", { text: "Open PRs" }), had && had.list ? pullList(had.list) : h("p", { class: "muted", text: had ? "" : "Asking GitHub\u2026" }), had && had.problem);
+  if (had && (had.busy || Date.now() - had.at < 30000)) return;
+  const entry = { at: Date.now(), busy: true, list: had && had.list, problem: null };
+  state.pulls.set(repo.full, entry);
+  if (!state.gh) state.gh = new GitHub(settings.token, { blobCache: blobs });
+  loadPulls(state.gh, repo).then((list) => { entry.list = list; }).catch((e) => {
+    if (refused(e)) {
+      entry.list = null;
+      entry.problem = h("div", { class: "decide" }, h("p", {}, h("strong", { text: "The board's token can't list pull requests yet." })),
+        h("p", {}, "On GitHub, open the board's token under ", h("a", { href: TOKENS, target: "_blank", rel: "noopener noreferrer", text: "Fine-grained tokens" }),
+          ", and under Repository permissions set Pull requests to Read-only. Then tap Read again here."));
+    } else {
+      entry.problem = h("p", { class: "muted", text: entry.list ? "GitHub couldn't be reached, so this is the last list read." : `Couldn't read the pull requests: ${e.message}` });
+    }
+  }).finally(() => {
+    entry.busy = false;
+    entry.at = Date.now();
+    const r = state.route;
+    if (state.pulls.get(repo.full) === entry && r.screen === "project" && r.repo === repo.full && r.tab === "prs") route();
+  });
+}
+
+function pullList(list) {
+  if (!list.length) return h("p", { class: "muted", text: "No open pull requests." });
+  return h("div", { class: "pulls" }, ...list.map((p) => h(p.url ? "a" : "div", { class: "card", href: p.url || null, target: "_blank", rel: "noopener noreferrer" },
+    h("div", { class: "meta" }, h("span", { class: "repo", text: `#${p.number}` }), h("span", { class: p.draft ? "chip" : "chip low", text: p.draft ? "draft" : "ready" }),
+      h("span", { class: "muted", text: changed(p.updated) })),
+    h("div", { class: "title", text: p.title }),
+    h("div", { class: "branch muted small", text: p.branch }))));
 }
 
 // ---------------------------------------------------------------- acting
@@ -191,8 +348,10 @@ async function perform(t, { lines, fields = null, expect = null, summary }) {
   if (state.offline) { toast("Offline: nothing was changed."); return false; }
   try {
     await act(state.gh, repoOf(t), t, { lines, fields, expect, summary });
+    state.acted.set(t.repo, Date.now());
     applyLocal(t, lines, fields);
     saveSnapshot(state.data);
+    state.route.screen === "projects" ? route() : refreshNav();
     return true;
   } catch (e) {
     toast(`Not saved: ${e.message}`, { ms: 7000 });
@@ -202,9 +361,9 @@ async function perform(t, { lines, fields = null, expect = null, summary }) {
 }
 
 /** Run an action after an Undo window. */
-function later(label, run, undo) {
+function later(repo, label, run, undo) {
   if (state.pending) state.pending.fire();
-  const p = { done: false };
+  const p = { done: false, repo };
   p.fire = async () => { if (p.done) return; p.done = true; clearTimeout(p.timer); state.pending = null; if (await run()) toast(`${label}. Saved.`); };
   p.timer = setTimeout(p.fire, UNDO_MS);
   state.pending = p;
@@ -213,12 +372,14 @@ function later(label, run, undo) {
 
 // ---------------------------------------------------------------- review deck
 
-function renderDeck(fresh = true) {
-  if (fresh && !renderDeck.open) state.hidden = new Set();   // a left swipe lasts until the deck is opened again
-  renderDeck.open = true;
-  const cards = deckCards(state.data.tickets, state.hidden);
+function renderDeck(repo) {
+  if (state.deck !== repo.full) state.hidden = new Set();   // a left swipe lasts until the deck is opened again
+  state.deck = repo.full;
+  const again = () => { if (state.deck === repo.full) renderDeck(repo); };
+  const back = h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" });
+  const cards = deckCards(ticketsOf(repo.full), state.hidden);
   if (!cards.length) {
-    return render(h("div", { class: "deck-empty" }, h("p", { class: "big", text: "Nothing needs you." }),
+    return render(back, h("div", { class: "deck-empty" }, h("p", { class: "big", text: "Nothing needs you." }),
       h("p", { class: "muted", text: "Questions, proposals and things to test show here." })));
   }
   const c = cards[0];
@@ -233,32 +394,32 @@ function renderDeck(fresh = true) {
     body.push(h("p", {}, h("strong", { text: "Try: " }), t.try));
   }
   const el = h("article", { class: "swipe" },
-    h("div", { class: "meta" }, h("span", { class: "repo", text: projectOf(t) }), h("span", { class: "chip", text: kindText }), h("span", { class: "count", text: `1 of ${cards.length}` })),
+    h("div", { class: "meta" }, h("span", { class: "chip", text: kindText }), h("span", { class: "count", text: `1 of ${cards.length}` })),
     h("h1", { text: t.title }),
     t.spokenSummary ? h("p", { class: "summary", text: t.spokenSummary }) : null,
     ...body,
-    h("div", { class: "hint muted small", text: right ? `Swipe right: ${right.label.toLowerCase()}. Left: later.` : "Swipe right to open it. Left: later." }));
+    h("div", { class: "hint muted small", text: right ? `Swipe right: ${right.label[0].toLowerCase()}${right.label.slice(1)}. Left: later.` : "Swipe right to open it. Left: later." }));
   const go = (dir) => {
-    if (dir === "left") { state.hidden.add(c.key); renderDeck(false); return; }
-    if (!right) { location.hash = `#/t/${encodeURIComponent(t.repo)}/${t.name}`; return; }
+    if (dir === "left") { state.hidden.add(c.key); again(); return; }
+    if (!right) { location.hash = ticketHash(t.repo, t.name); return; }
     state.hidden.add(c.key);
-    renderDeck(false);
-    later(`${t.title}: ${right.label}`, () => perform(t, {
+    again();
+    later(t.repo, `${t.title}: ${right.label}`, () => perform(t, {
       lines: right.lines, fields: right.fields || null, summary: right.label.toLowerCase(),
       expect: c.kind === "testing" ? ["testing"] : c.kind === "proposal" ? ["proposed"] : null,
-    }).then((ok) => { renderDeck.open && route(); return ok; }), () => { state.hidden.delete(c.key); renderDeck(false); });
+    }).then((ok) => { if (!ok) state.hidden.delete(c.key); again(); return ok; }), () => { state.hidden.delete(c.key); again(); });
   };
   swipeable(el, go);
-  render(el, h("div", { class: "row deck-buttons" },
+  render(back, el, h("div", { class: "row deck-buttons" },
     h("button", { text: "Later", onclick: () => go("left") }),
     h("button", { class: "icon", title: "Read aloud", "aria-label": "Read aloud", text: "\ud83d\udd0a", onclick: () => speak(t) }),
-    h("a", { class: "button", href: `#/t/${encodeURIComponent(t.repo)}/${t.name}`, text: "Open" }),
+    h("a", { class: "button", href: ticketHash(t.repo, t.name), text: "Open" }),
     h("button", { class: "primary", text: right ? right.label.replace(/^Answered: /, "Answer: ").replace("Proposal approved", "Approve proposal") : "Open", onclick: () => go("right") })));
 }
 
 function swipeable(el, go) {
   let x0 = null, dx = 0;
-  el.addEventListener("pointerdown", (e) => { x0 = e.clientX; dx = 0; el.setPointerCapture(e.pointerId); el.style.transition = "none"; });
+  el.addEventListener("pointerdown", (e) => { x0 = e.clientX; dx = 0; state.dragging = true; el.setPointerCapture(e.pointerId); el.style.transition = "none"; });
   el.addEventListener("pointermove", (e) => {
     if (x0 == null) return;
     dx = e.clientX - x0;
@@ -268,6 +429,7 @@ function swipeable(el, go) {
   const end = () => {
     if (x0 == null) return;
     x0 = null;
+    state.dragging = false;
     el.style.transition = "";
     const width = el.offsetWidth || 300;
     if (Math.abs(dx) > width * 0.3) {
@@ -283,19 +445,17 @@ function swipeable(el, go) {
 
 // ---------------------------------------------------------------- ticket view
 
-function renderTicket(k) {
-  renderDeck.open = false;
-  const t = ticketByKey(k);
-  if (!t) return render(h("p", { text: "That ticket isn't on the board any more." }), h("a", { href: "#/board", text: "Back to the board" }));
-  const repo = repoOf(t);
+function renderTicket(repo, name) {
+  const t = ticketsOf(repo.full).find((x) => x.name === name);
+  if (!t) return render(h("p", { text: "That ticket isn't on the board any more." }), h("a", { href: projectHash(repo.full), text: `Back to ${repo.project}` }));
   const status = h("span", { class: "chip", text: t.status });
   const parts = [
-    h("div", { class: "meta" }, h("span", { class: "repo", text: projectOf(t) }), h("span", { class: `chip ${t.priority}`, text: t.priority }), status,
+    h("div", { class: "meta" }, h("span", { class: `chip ${t.priority}`, text: t.priority }), status,
       h("button", { class: "icon", title: "Read aloud", "aria-label": "Read aloud", text: "\ud83d\udd0a", onclick: () => speak(t) })),
     h("h1", { text: t.title }),
     t.spokenSummary ? h("p", { class: "summary", text: t.spokenSummary }) : null,
   ];
-  const done = () => renderTicket(k);
+  const done = () => { if (state.route.repo === repo.full && state.route.ticket === name) renderTicket(repo, name); };
 
   if (t.question && !["approved", "archived"].includes(t.status)) parts.push(questionBox(t, done));
   if (t.status === "proposed" && !t.proposalApproved) {
@@ -321,7 +481,7 @@ function renderTicket(k) {
   } else arts.replaceChildren(h("p", { class: "muted", text: "An idea: no proposal yet." }));
   parts.push(h("h2", { text: "The change" }), arts);
   parts.push(h("h2", { text: "Conversation" }), conversation(t));
-  render(h("a", { href: "#/board", class: "back", text: "\u2190 Board" }), ...parts);
+  render(h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), ...parts);
 }
 
 function questionBox(t, done) {
@@ -368,11 +528,10 @@ function conversation(t) {
 
 // ---------------------------------------------------------------- start
 
-window.addEventListener("hashchange", () => { if (!(location.hash || "").startsWith("#/review")) renderDeck.open = false; route(); });
+window.addEventListener("hashchange", route);
 window.addEventListener("pagehide", () => { if (state.pending) state.pending.fire(); blobs.save(); });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 const snap = loadSnapshot();
 if (settings.token) state.gh = new GitHub(settings.token, { blobCache: blobs });
 if (snap && settings.token) { state.data = snap; state.offline = false; }
-route();
-if (settings.token) refresh({ quiet: Boolean(snap) });
+if (settings.token) refresh(); else route();

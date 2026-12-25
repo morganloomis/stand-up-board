@@ -41,40 +41,66 @@ export function ticketFiles(tree) {
   return [...out, ...archived.slice(0, KEEP_ARCHIVED)];
 }
 
-/** Read every repo the token can see that has stand-up installed. */
-export async function loadBoard(gh, { onRepo } = {}) {
-  const repos = (await gh.repos()).filter((r) => !r.archived);
-  const found = [];
+/** One repo read whole: null when stand-up isn't installed there. `onFound` runs before its tickets are read. */
+async function readProject(gh, r, onFound) {
+  const tree = await gh.tree(r.owner.login, r.name, r.default_branch);
+  const marker = tree.find((e) => e.path === MARKER && e.type === "blob");
+  if (!marker) return null;
+  const repo = {
+    full: r.full_name, owner: r.owner.login, name: r.name, branch: r.default_branch,
+    project: markerName(await gh.blob(r.owner.login, r.name, marker.sha)) || r.name,
+  };
+  onFound(repo);
   const tickets = [];
   const errors = [];
-  await Promise.all(repos.map(async (r) => {
+  for (const f of ticketFiles(tree)) {
     try {
-      const tree = await gh.tree(r.owner.login, r.name, r.default_branch);
-      const marker = tree.find((e) => e.path === MARKER && e.type === "blob");
-      if (!marker) return;
-      const repo = {
-        full: r.full_name, owner: r.owner.login, name: r.name, branch: r.default_branch,
-        project: markerName(await gh.blob(r.owner.login, r.name, marker.sha)) || r.name,
-        artifacts: Object.fromEntries(tree.filter((e) => e.type === "blob").map((e) => [e.path, e.sha])),
-      };
-      found.push(repo);
-      for (const f of ticketFiles(tree)) {
-        try {
-          const ticketText = await gh.blob(r.owner.login, r.name, f.ticket);
-          const conversationText = f.conversation ? await gh.blob(r.owner.login, r.name, f.conversation) : "";
-          tickets.push({ ...summarize({ repo: r.full_name, name: f.name, place: f.place, ticketText, conversationText, archived: f.archived }), folder: f.folder });
-        } catch (e) {
-          errors.push(`${r.full_name} ${f.name}: ${e.message}`);
-        }
-      }
-      onRepo && onRepo(repo);
+      const ticketText = await gh.blob(r.owner.login, r.name, f.ticket);
+      const conversationText = f.conversation ? await gh.blob(r.owner.login, r.name, f.conversation) : "";
+      tickets.push({ ...summarize({ repo: r.full_name, name: f.name, place: f.place, ticketText, conversationText, archived: f.archived }), folder: f.folder });
     } catch (e) {
-      errors.push(`${r.full_name}: ${e.message}`);
+      errors.push(`${r.full_name} ${f.name}: ${e.message}`);
     }
+  }
+  return { repo, tickets, errors };
+}
+
+/**
+ * Read every repo the token can see that has stand-up installed. The project named `first` is read
+ * whole before any other, so it can be shown at once; the rest follow side by side.
+ * `onFound(repo)` runs when a project is known, `onRead({repo, tickets, errors})` when it is read.
+ * Returns {repos, errors}: every project found, and what could not be read.
+ */
+export async function loadBoard(gh, { first = "", onFound = () => {}, onRead = () => {} } = {}) {
+  const all = (await gh.repos()).filter((r) => !r.archived);
+  const repos = [];
+  const errors = [];
+  const failed = [];
+  const read = async (r) => {
+    try {
+      const got = await readProject(gh, r, (repo) => { repos.push(repo); onFound(repo); });
+      if (!got) return;
+      errors.push(...got.errors);
+      onRead(got);
+    } catch (e) {
+      if (e.status === 401) throw e;
+      errors.push(`${r.full_name}: ${e.message}`);
+      failed.push(r.full_name);
+    }
+  };
+  const start = all.find((r) => r.full_name === first);
+  if (start) await read(start);
+  await Promise.all(all.filter((r) => r !== start).map(read));
+  return { repos, errors, failed };
+}
+
+/** A project's open pull requests, most recently changed first. */
+export async function loadPulls(gh, repo) {
+  const list = await gh.pulls(repo.owner, repo.name);
+  return list.map((p) => ({
+    number: p.number, title: p.title || "", draft: Boolean(p.draft), branch: (p.head && p.head.ref) || "",
+    updated: p.updated_at || "", url: /^https:\/\/github\.com\//.test(p.html_url || "") ? p.html_url : "",
   }));
-  for (const repo of found) delete repo.artifacts;   // only needed while reading
-  found.sort((a, b) => a.project.localeCompare(b.project));
-  return { repos: found, tickets, errors };
 }
 
 /** The change's own files (proposal, design, tasks) for the ticket view. */

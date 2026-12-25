@@ -2,7 +2,7 @@
   "name": "stand-up board",
   "short_name": "stand-up",
   "description": "Voice tickets from every repo with stand-up, for answering and approving.",
-  "start_url": "./#/review",
+  "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "background_color": "#f6f7f9",

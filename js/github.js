@@ -64,6 +64,11 @@ export class GitHub {
     return out;
   }
 
+  /** Open pull requests, most recently changed first, up to 100. Needs "Pull requests: read" on private repos. */
+  async pulls(owner, repo) {
+    return this.request(`/repos/${owner}/${repo}/pulls?state=open&sort=updated&direction=desc&per_page=100`);
+  }
+
   /** Whole tree of a branch: [{path, sha, type}]. */
   async tree(owner, repo, branch) {
     const t = await this.request(`/repos/${owner}/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`, { allow404: true });
