@@ -1,12 +1,13 @@
-// The stand-up board: choose a project, then its tickets, review deck, answers and open pull requests.
+// The stand-up board: choose a project, then its tickets, review deck, answers, timesheet and open pull requests.
 import { GitHub } from "./github.js";
-import { settings, saveSnapshot, loadSnapshot, BlobCache } from "./store.js";
+import { settings, saveSnapshot, loadSnapshot, saveTime, loadTime, BlobCache } from "./store.js";
 import { loadBoard, loadArtifacts, loadPulls, act } from "./data.js";
-import { parseRoute, hashOf, projectHash, ticketHash } from "./routes.js";
+import { parseRoute, hashOf, projectHash, ticketHash, reviewHash } from "./routes.js";
 import {
-  STAGES, PRIORITIES, compare, deckCards, rightSwipe, spoken, stamp,
-  openQuestion, parseQuestion, proposalApproved, stageOf, last,
+  STAGES, PRIORITIES, compare, deckCards, stageCards, rightSwipe, spoken, stamp,
+  openQuestion, parseQuestion, proposalApproved, goGiven, stageOf, last,
 } from "./tickets.js";
+import { timeTree, readWeek, mondayOf, addDays, dayKey, byDay, total, spell, KINDS } from "./time.js";
 import { renderMarkdown } from "./md.js";
 
 const UNDO_MS = 5000;
@@ -15,6 +16,7 @@ const TOKENS = "https://github.com/settings/personal-access-tokens";
 const state = {
   gh: null, data: null, offline: false, loading: false, priority: "", hidden: new Set(), pending: null,
   route: { screen: "projects" }, deck: "", dragging: false, pulls: new Map(), acted: new Map(), problem: "",
+  time: new Map(), monday: null, opened: new Set(),
 };
 const blobs = new BlobCache();
 
@@ -108,7 +110,7 @@ async function refresh({ quiet = false } = {}) {
 
 /** Something new was read: draw it where it shows, and leave the rest of the screen alone. */
 function landed(full) {
-  if (state.route.screen === "projects" || state.route.repo === full) redraw();
+  if (["projects", "week"].includes(state.route.screen) || state.route.repo === full) redraw();
   else refreshNav();
 }
 
@@ -123,6 +125,7 @@ function redraw() {
 
 const TABS = [
   { id: "tickets", label: "Tickets", draw: renderTickets, also: ["review"] },
+  { id: "time", label: "Timesheet", draw: renderTimesheet },
   { id: "prs", label: "Open PRs", draw: renderPulls },
 ];
 
@@ -133,9 +136,9 @@ function nav() {
   const top = h("div", { class: "bar" },
     repo ? h("a", { href: "#/projects", class: "project", "aria-label": `${repo.project}. All projects${elsewhere ? ", another one needs you" : ""}` },
       h("span", { "aria-hidden": "true", text: "\u2039 " }), h("span", { class: "name", text: repo.project }), elsewhere ? h("span", { class: "dot" }) : null)
-      : h("a", { href: "#/projects", class: "project" }, h("span", { class: "name", text: r.screen === "settings" ? "\u2039 Projects" : "stand-up" })),
+      : h("a", { href: "#/projects", class: "project" }, h("span", { class: "name", text: r.screen === "projects" ? "stand-up" : "\u2039 Projects" })),
     h("a", { href: "#/settings", class: r.screen === "settings" ? "on" : "", "aria-current": r.screen === "settings" ? "page" : null, text: "Settings" }),
-    h("button", { class: "icon", title: "Read again", "aria-label": "Read again", onclick: () => { state.pulls.clear(); refresh(); if (state.route.tab === "prs") route(); }, text: "\u21bb" }));
+    h("button", { class: "icon", title: "Read again", "aria-label": "Read again", onclick: () => { state.pulls.clear(); staleTime(); refresh(); if (["prs", "time"].includes(state.route.tab) || state.route.screen === "week") route(); }, text: "\u21bb" }));
   const tabs = repo && h("div", { class: "tabs" }, ...TABS.map((t) => {
     const on = t.id === r.tab || (t.also || []).includes(r.tab);
     return h("a", { href: projectHash(repo.full, t.id), class: on ? "on" : "", "aria-current": on ? "page" : null, text: t.label });
@@ -168,6 +171,7 @@ function route() {
   let r = parseRoute(location.hash, settings.project);
   if (!settings.token) r = { screen: "settings" };
   if (r.screen === "project" && r.tab !== "review" && !TABS.some((t) => t.id === r.tab)) r.tab = "tickets";
+  if (r.stage && !STAGES.some(([id]) => id === r.stage)) r.stage = "";
   state.route = r;
   if (state.pending && (r.screen !== "project" || r.repo !== state.pending.repo)) state.pending.fire();
   if (r.tab !== "review" || r.ticket) state.deck = "";
@@ -175,6 +179,7 @@ function route() {
   const again = h("div", { class: "center" }, h("button", { class: "primary", text: "Try again", onclick: () => refresh() }));
   if (!state.data && !state.loading) return state.problem ? render(h("p", { class: "center", text: state.problem }), again) : refresh();
   if (r.screen === "projects") return renderProjects();
+  if (r.screen === "week") return renderWeek();
   const repo = repoNamed(r.repo);
   if (!repo || (repo.read === false && state.loading)) {
     if (state.loading) return render(h("p", { class: "muted center", text: "Reading your tickets\u2026" }));
@@ -189,7 +194,7 @@ function route() {
   settings.project = r.repo;
   if (location.hash !== hashOf(r)) history.replaceState(null, "", hashOf(r));
   if (r.ticket) return renderTicket(repo, r.ticket);
-  if (r.tab === "review") return renderDeck(repo);
+  if (r.tab === "review") return renderDeck(repo, r.stage);
   return TABS.find((t) => t.id === r.tab).draw(repo);
 }
 
@@ -198,6 +203,7 @@ function route() {
 function startOver() {
   Object.assign(state, { gh: null, data: null, loading: false, offline: false, problem: "" });
   state.pulls.clear();
+  state.time.clear();
   blobs.clear();
 }
 
@@ -226,7 +232,7 @@ function renderSettings() {
       } }),
       h("button", { text: "Forget this device's token", onclick: () => {
         settings.forget(); startOver(); input.value = ""; exp.value = "";
-        toast("The token and the saved tickets are gone from this device.");
+        toast("The token and the saved tickets and time are gone from this device.");
       } })),
     who,
     h("p", { class: "muted small", text: "The token is never written to a repo or sent anywhere but api.github.com." }),
@@ -242,7 +248,7 @@ function renderProjects() {
     return render(h("p", { class: "center", text: "No repos with stand-up installed are visible to this token." }),
       h("p", { class: "muted center", text: "A repo shows here once it has .stand-up.yaml and the token can read it." }), tokenLine());
   }
-  render(h("h1", { text: "Projects" }), h("div", { class: "projects" }, ...repos.map((r) => {
+  render(h("div", { class: "filters" }, h("h1", { text: "Projects" }), h("a", { class: "button", href: "#/week", text: "Whole week" })), h("div", { class: "projects" }, ...repos.map((r) => {
     const n = needs(r);
     const what = n == null ? "Not read yet" : n ? `${n} need${n === 1 ? "s" : ""} you` : "Nothing needs you";
     return h("a", { class: "card", href: projectHash(r.full) }, h("span", { class: "title", text: r.project }),
@@ -260,6 +266,7 @@ function tokenLine() {
 function card(t, { compact = false } = {}) {
   const chips = [h("span", { class: `chip ${t.priority}`, text: t.priority })];
   if (t.question) chips.push(h("span", { class: "chip ask", text: "question" }));
+  if (t.stage === "ready" && t.go) chips.push(h("span", { class: "chip low", text: "your go" }));
   return h("a", { class: "card", href: ticketHash(t.repo, t.name) },
     h("div", { class: "meta" }, ...chips),
     h("div", { class: "title", text: t.title }),
@@ -276,10 +283,11 @@ function renderTickets(repo) {
   const cols = STAGES.map(([id, label]) => {
     const ts = list.filter((t) => t.stage === id).sort(compare);
     if (!ts.length && ["blocked", "planning"].includes(id)) return null;
-    return h("section", { class: `col ${id}` }, h("h2", {}, label, h("span", { class: "count", text: ts.length ? ` ${ts.length}` : "" })),
+    return h("section", { class: `col ${id}` }, h("h2", {}, label, h("span", { class: "count", text: ts.length ? ` ${ts.length}` : "" }),
+        ts.length ? h("a", { href: reviewHash(repo.full, id), "aria-label": `Review ${label}`, text: "Review" }) : null),
       ...ts.map((t) => card(t, { compact: id === "done" })));
   });
-  render(h("div", { class: "filters" }, h("a", { class: n ? "button primary" : "button", href: projectHash(repo.full, "review"), text: n ? `Review (${n})` : "Review" }), prSel),
+  render(h("div", { class: "filters" }, h("a", { class: n ? "button primary" : "button", href: reviewHash(repo.full), text: n ? `Review (${n})` : "Review" }), prSel),
     all.length ? h("div", { class: "columns" }, ...cols)
       : h("p", { class: "muted center", text: repo.read === false ? "This project couldn't be read. Try Read again." : "No tickets yet." }));
 }
@@ -332,6 +340,120 @@ function pullList(list) {
     h("div", { class: "branch muted small", text: p.branch }))));
 }
 
+// ---------------------------------------------------------------- timesheet
+
+const TIME_FRESH_MS = 60000;
+const clock = (iso) => new Date(iso).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+const dayName = (d, more = {}) => d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "short", ...more });
+
+function staleTime() { for (const e of state.time.values()) e.at = 0; }
+
+function timeOf(repo) {
+  if (!state.time.has(repo.full)) {
+    const saved = loadTime()[repo.full] || {};
+    state.time.set(repo.full, { at: 0, tree: null, swept: saved.swept || "", weeks: saved.weeks || {}, busy: new Set(), problem: "" });
+  }
+  return state.time.get(repo.full);
+}
+
+/** Read a repo's week unless that was just done, then draw it if it is still on screen. */
+async function readTime(repo, monday) {
+  const e = timeOf(repo), key = dayKey(monday);
+  const fresh = Date.now() - e.at < TIME_FRESH_MS;
+  if (e.busy.has(key) || (fresh && (e.problem || (e.weeks[key] && e.weeks[key].at >= e.at)))) return;
+  if (!state.gh) state.gh = new GitHub(settings.token, { blobCache: blobs });
+  const gh = state.gh;
+  e.busy.add(key);
+  try {
+    if (!fresh || !e.tree) { e.tree = await timeTree(gh, repo); e.at = Date.now(); }
+    const got = await readWeek(gh, repo, e.tree, monday);
+    Object.assign(e, { swept: got.swept, problem: "" });
+    e.weeks[key] = { at: Date.now(), rows: got.rows, bad: got.bad };
+    if (state.time.get(repo.full) === e) { saveTime(state.time); blobs.save(); }
+  } catch (x) {
+    Object.assign(e, { at: Date.now(), tree: null, problem: x.message });
+  }
+  e.busy.delete(key);
+  const r = state.route;
+  if (state.time.get(repo.full) === e && (r.screen === "week" || (r.tab === "time" && r.repo === repo.full))) redraw();
+}
+
+function renderTimesheet(repo) { timesheet([repo], false); }
+function renderWeek() { timesheet(state.data ? state.data.repos : [], true); }
+
+function timesheet(repos, whole) {
+  const now = mondayOf(new Date());
+  if (!state.monday || state.monday > now) state.monday = now;
+  const monday = state.monday, key = dayKey(monday), sunday = addDays(monday, 6);
+  for (const r of repos) readTime(r, monday);
+  const parts = repos.map((repo) => ({ repo, e: timeOf(repo) }));
+  const rows = parts.flatMap(({ repo, e }) => ((e.weeks[key] || {}).rows || []).map((r) => ({ ...r, repo })));
+  const reading = parts.filter(({ e }) => e.busy.has(key) && !e.weeks[key]);
+  const failed = parts.filter(({ e }) => e.problem);
+  const bad = parts.some(({ e }) => (e.weeks[key] || {}).bad);
+  const move = (n) => { state.monday = addDays(monday, n); route(); };
+  const title = `${monday.toLocaleDateString([], { day: "numeric", month: "short" })} to ${sunday.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`;
+  const isNow = +monday === +now;
+  render(
+    h("h1", { text: whole ? "Whole week" : "Timesheet" }),
+    h("div", { class: "week" },
+      h("button", { class: "icon", "aria-label": "Earlier week", text: "\u2039", onclick: () => move(-7) }),
+      h("div", { class: "which" }, h("strong", { text: isNow ? "This week" : title }), isNow ? h("span", { class: "muted small", text: title }) : h("button", { class: "link", text: "This week", onclick: () => { state.monday = now; route(); } })),
+      h("button", { class: "icon", "aria-label": "Later week", text: "\u203a", disabled: isNow, onclick: () => move(7) })),
+    rows.length ? h("p", { class: "totals" }, ...totals(rows)) : null,
+    rows.length ? h("div", { class: whole ? "sheet whole" : "sheet" },
+      h("div", { class: "cells head muted small", "aria-hidden": "true" }, ...["Work", "Start", "End", "Total"].map((t) => h("span", { text: t })), whole ? h("span", { text: "Repo" }) : null),
+      ...byDay(rows).map((d) => h("section", { class: "day" },
+        h("h2", {}, h("span", { text: dayName(d.date) }), h("span", { class: "small sums" }, ...totals(d.rows, true))),
+        ...d.rows.map((r) => timeRow(r, whole)))))
+      : h("p", { class: "muted center", text: reading.length ? "Reading the time log\u2026" : failed.length ? "The time log couldn't be read." : `No time logged ${isNow ? "yet this week" : "in this week"}.` }),
+    rows.length && reading.length ? h("p", { class: "muted small", text: "Still reading\u2026" }) : null,
+    ...notes(parts, failed, bad, key),
+  );
+}
+
+/** The two totals side by side. They can overlap, so they are never added together. */
+function totals(rows, some = false) {
+  return KINDS.filter((k) => !some || total(rows, k)).map((k) => h("span", { class: `sum ${k}` }, k === "machine" ? "Machine " : "Conversation ", h("strong", { text: spell(total(rows, k)) })));
+}
+
+function timeRow(r, whole) {
+  const id = `${r.repo.full}/${r.id}`;
+  const where = { pc: "Claude Code on the PC", cloud: "Claude Code in the cloud", app: "The Claude app", hand: "Added by hand" }[r.source];
+  const tickets = r.ticket.split(";").filter(Boolean);
+  const known = (name) => ticketsOf(r.repo.full).some((t) => t.name === name);
+  const box = h("details", { class: "work", open: state.opened.has(id) },
+    h("summary", { class: "cells" },
+      h("span", { class: `kind ${r.kind}`, text: r.kind === "machine" ? "Machine" : "Conversation" }),
+      h("span", { text: clock(r.start) }), h("span", { text: clock(r.end) }),
+      h("span", { class: "sum" }, h("strong", { text: spell(r.minutes) }), r.shared ? h("span", { class: "share", title: "Part of the time", "aria-label": ", part of the time", text: "*" }) : null),
+      whole ? h("span", { class: "in muted", text: r.repo.project }) : null),
+    h("div", { class: "more small" },
+      r.shared ? h("p", { text: r.kind === "conversation"
+        ? `* ${spell(r.minutes)} of the ${spell(r.span)} from start to end. The rest went to another project, or was a long pause on a question.`
+        : `* ${spell(r.minutes)} of the ${spell(r.span)} from start to end. The rest was waiting on you.` }) : null,
+      tickets.length ? h("p", {}, tickets.length > 1 ? "Tickets: " : "Ticket: ", ...tickets.flatMap((t, i) => [i ? ", " : "", known(t) ? h("a", { href: ticketHash(r.repo.full, t), text: t }) : t])) : null,
+      r.note ? h("p", { text: r.note }) : null,
+      h("p", { class: "muted", text: [where, r.repo.full].filter(Boolean).join(" \u00b7 ") })));
+  box.addEventListener("toggle", () => { box.open ? state.opened.add(id) : state.opened.delete(id); });
+  return box;
+}
+
+function notes(parts, failed, bad, key) {
+  const out = [];
+  if (failed.length) {
+    const seen = failed.map(({ e }) => (e.weeks[key] || {}).at).filter(Boolean);
+    const which = failed.length < parts.length ? `${failed.map(({ repo }) => repo.project).join(", ")}: ` : "";
+    out.push(h("p", { class: "banner", text: `${which}GitHub couldn't be read${seen.length ? `, so this is as read ${new Date(Math.min(...seen)).toLocaleString()}` : ""}.` }));
+  }
+  if (bad) out.push(h("p", { class: "muted small", text: "Part of the time log couldn't be read." }));
+  const swept = parts.map(({ e }) => e.swept).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0];
+  out.push(h("p", { class: "muted small", text: swept
+    ? `App calls and tasks were last logged ${dayName(new Date(swept))} at ${clock(swept)}. Later ones come in overnight.`
+    : "App calls and tasks haven't been logged yet. They come in overnight." }));
+  return out;
+}
+
 // ---------------------------------------------------------------- acting
 
 function applyLocal(t, lines, fields) {
@@ -340,6 +462,7 @@ function applyLocal(t, lines, fields) {
   const raw = openQuestion(t.entries);
   Object.assign(t, { rawQuestion: raw, ...(({ text, options, pick, multi }) => ({ question: text, options, pick, multi }))(parseQuestion(raw)) });
   t.proposalApproved = proposalApproved(t.entries);
+  t.go = goGiven(t.entries);
   t.result = last(t.entries, "Result");
   t.stage = stageOf(t);
 }
@@ -372,19 +495,27 @@ function later(repo, label, run, undo) {
 
 // ---------------------------------------------------------------- review deck
 
-function renderDeck(repo) {
-  if (state.deck !== repo.full) state.hidden = new Set();   // a left swipe lasts until the deck is opened again
-  state.deck = repo.full;
-  const again = () => { if (state.deck === repo.full) renderDeck(repo); };
-  const back = h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" });
-  const cards = deckCards(ticketsOf(repo.full), state.hidden);
+/** Every ticket that needs the maintainer, or with `stage` every ticket in that one column. */
+function renderDeck(repo, stage = "") {
+  const deck = `${repo.full}/${stage}`;
+  if (state.deck !== deck) state.hidden = new Set();   // a left swipe lasts until the deck is opened again
+  state.deck = deck;
+  const again = () => { if (state.deck === deck) renderDeck(repo, stage); };
+  const all = ticketsOf(repo.full);
+  const pick = h("select", { "aria-label": "Which tickets", onchange: (e) => { location.hash = reviewHash(repo.full, e.target.value); } },
+    h("option", { value: "", selected: !stage, text: `Needs you (${deckCards(all).length})` }),
+    ...STAGES.map(([id, label]) => [id, id === "needs" ? "Questions" : label, stageCards(all, id).length]).filter(([id, , n]) => n || id === stage)
+      .map(([id, label, n]) => h("option", { value: id, selected: id === stage, text: `${label} (${n})` })));
+  const back = h("div", { class: "filters" }, h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), pick);
+  const cards = stage ? stageCards(all, stage, state.hidden) : deckCards(all, state.hidden);
   if (!cards.length) {
-    return render(back, h("div", { class: "deck-empty" }, h("p", { class: "big", text: "Nothing needs you." }),
-      h("p", { class: "muted", text: "Questions, proposals and things to test show here." })));
+    return render(back, h("div", { class: "deck-empty" }, h("p", { class: "big", text: stage ? "That's all of them." : "Nothing needs you." }),
+      h("p", { class: "muted", text: stage ? "Cards you left for later are back when you open this again." : "Questions, proposals and things to test show here." })));
   }
   const c = cards[0];
   const t = c.ticket;
-  const kindText = { proposal: "Proposal waiting for your OK", question: "Question", testing: "Ready to test" }[c.kind];
+  const kindText = { proposal: "Proposal waiting for your OK", question: "Question", testing: "Ready to test",
+    go: "Ready to build", look: t.stage === "ready" ? "Ready to build, you gave your go" : (STAGES.find(([id]) => id === t.stage) || [])[1] }[c.kind];
   const right = rightSwipe(c);
   const body = [];
   if (c.kind === "question") {
@@ -392,6 +523,10 @@ function renderDeck(repo) {
     if (t.options.length) body.push(h("ul", { class: "options" }, ...t.options.map((o) => h("li", { class: o === t.pick ? "pick" : "", text: o === t.pick ? `${o} (Claude's pick)` : o }))));
   } else if (c.kind === "testing" && t.try) {
     body.push(h("p", {}, h("strong", { text: "Try: " }), t.try));
+  } else if (t.stage === "ready") {
+    const waits = t.dependsOn.filter((d) => all.some((x) => x.name === d && x.stage !== "done"));
+    if (waits.length) body.push(h("p", {}, h("strong", { text: "Waits for: " }), waits.join(", ")));
+    if (c.kind === "go") body.push(h("p", { class: "muted", text: "A go doesn't start anything. Claude asks before it builds." }));
   }
   const el = h("article", { class: "swipe" },
     h("div", { class: "meta" }, h("span", { class: "chip", text: kindText }), h("span", { class: "count", text: `1 of ${cards.length}` })),
@@ -406,7 +541,7 @@ function renderDeck(repo) {
     again();
     later(t.repo, `${t.title}: ${right.label}`, () => perform(t, {
       lines: right.lines, fields: right.fields || null, summary: right.label.toLowerCase(),
-      expect: c.kind === "testing" ? ["testing"] : c.kind === "proposal" ? ["proposed"] : null,
+      expect: c.kind === "testing" ? ["testing"] : c.kind === "proposal" ? ["proposed"] : c.kind === "go" ? ["planned"] : null,
     }).then((ok) => { if (!ok) state.hidden.delete(c.key); again(); return ok; }), () => { state.hidden.delete(c.key); again(); });
   };
   swipeable(el, go);
@@ -468,6 +603,11 @@ function renderTicket(repo, name) {
       ["Approve", () => perform(t, { lines: ["Answer: Approved"], fields: { status: "approved" }, expect: ["testing"], summary: "approved" })],
     ], (note) => perform(t, { lines: [`Note: ${note}`], fields: { status: "planned" }, expect: ["testing"], summary: "notes from testing" }), done,
     "Notes send it back to be fixed."));
+  }
+  if (t.status === "planned" && !t.question) {
+    parts.push(decisionBox(t.go ? "You gave this your go. Claude asks before it builds." : "Planned and ready to build. A go doesn't start anything: Claude asks before it builds.",
+      t.go ? [] : [["Go", () => perform(t, { lines: ["Answer: Go"], expect: ["planned"], summary: "go" })]],
+      (note) => perform(t, { lines: [`Note: ${note}`], expect: ["planned"], summary: "notes on the plan" }), done, t.go ? "Notes take the go back." : ""));
   }
   if (t.status === "approved") parts.push(h("p", { class: "muted", text: "Approved. The next Claude session archives it." }));
 

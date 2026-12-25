@@ -113,6 +113,16 @@ export function proposalApproved(entries) {
   return flat(entries).some(([k, x]) => k === "Answer" && x.trim().replace(/\.$/, "").toLowerCase() === "proposal approved");
 }
 
+/** The maintainer's go on a planned ticket, good until anything else is said about it. It starts nothing. */
+export function goGiven(entries) {
+  let go = false;
+  for (const [k, x] of flat(entries)) {
+    if (k === "Answer" && x.trim().replace(/\.$/, "").toLowerCase() === "go") go = true;
+    else if (["Question", "Note", "Result"].includes(k)) go = false;
+  }
+  return go;
+}
+
 export function last(entries, kind) {
   const all = flat(entries).filter(([k]) => k === kind);
   return all.length ? all.at(-1)[1] : "";
@@ -193,6 +203,7 @@ export function summarize({ repo, name, place, ticketText, conversationText, arc
     pick: q.pick,
     multi: q.multi,
     proposalApproved: proposalApproved(entries),
+    go: goGiven(entries),
     result: last(entries, "Result"),
     try: last(entries, "Try"),
   };
@@ -219,15 +230,26 @@ export function compare(a, b) {
 
 /** Cards that need the maintainer, in the order they are shown. */
 export function deckCards(tickets, hidden = new Set()) {
-  const kind = (t) =>
-    t.status === "proposed" && !t.proposalApproved ? "proposal"
-      : t.question && !["approved", "archived"].includes(t.status) ? "question"
-        : t.status === "testing" ? "testing" : null;
+  return cards(tickets, hidden, needed);
+}
+
+/** One stage's cards, whether or not they need the maintainer, in the order of its column. */
+export function stageCards(tickets, stage, hidden = new Set()) {
+  return cards(tickets.filter((t) => t.stage === stage), hidden, (t) => needed(t) || (t.status === "planned" && !t.go ? "go" : "look"), false);
+}
+
+function needed(t) {
+  return t.status === "proposed" && !t.proposalApproved ? "proposal"
+    : t.question && !["approved", "archived"].includes(t.status) ? "question"
+      : t.status === "testing" ? "testing" : null;
+}
+
+function cards(tickets, hidden, kind, ranked = true) {
   const rank = { question: 0, proposal: 1, testing: 2 };
   return tickets
     .map((t) => ({ ticket: t, kind: kind(t), key: `${t.repo}/${t.name}` }))
     .filter((c) => c.kind && !hidden.has(c.key))
-    .sort((a, b) => rank[a.kind] - rank[b.kind] || compare(a.ticket, b.ticket));
+    .sort((a, b) => (ranked ? rank[a.kind] - rank[b.kind] : 0) || compare(a.ticket, b.ticket));
 }
 
 /** What a right swipe does to a card: {fields?, lines?, label} or null (open the ticket instead). */
@@ -236,6 +258,7 @@ export function rightSwipe(card) {
   if (card.kind === "proposal") return { lines: ["Answer: Proposal approved"], label: "Proposal approved" };
   if (card.kind === "question") return t.pick ? { lines: [`Answer: ${t.pick}`], label: `Answered: ${t.pick}` } : null;
   if (card.kind === "testing") return { fields: { status: "approved" }, lines: ["Answer: Approved"], label: "Approved" };
+  if (card.kind === "go") return { lines: ["Answer: Go"], label: "Go" };
   return null;
 }
 

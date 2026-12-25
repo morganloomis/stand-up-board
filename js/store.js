@@ -1,6 +1,6 @@
-// What the board keeps on this device: the token, an optional expiry date, the last project opened, the last board read
-// (for offline) and a cache of file contents by SHA. Nothing here is ever sent anywhere but GitHub.
-const K = { token: "standup.token", expires: "standup.expires", project: "standup.project", snapshot: "standup.snapshot", blobs: "standup.blobs" };
+// What the board keeps on this device: the token, an optional expiry date, the last project opened, the last board and
+// weeks of time read (for offline) and a cache of file contents by SHA. Nothing here is ever sent anywhere but GitHub.
+const K = { token: "standup.token", expires: "standup.expires", project: "standup.project", snapshot: "standup.snapshot", blobs: "standup.blobs", time: "standup.time" };
 const MAX_BLOBS = 600;
 
 const ls = () => globalThis.localStorage;
@@ -21,6 +21,22 @@ export function saveSnapshot(data) {
 
 export function loadSnapshot() {
   try { return JSON.parse(ls().getItem(K.snapshot) || "null"); } catch { return null; }
+}
+
+const KEEP_WEEKS = 4;
+
+/** The weeks of time read last: {repo: {swept, weeks: {monday: {at, rows}}}}, a few for each project. */
+export function saveTime(all) {
+  const out = {};
+  for (const [repo, e] of all) {
+    const weeks = Object.entries(e.weeks).sort((a, b) => b[1].at - a[1].at).slice(0, KEEP_WEEKS);
+    if (weeks.length) out[repo] = { swept: e.swept, weeks: Object.fromEntries(weeks) };
+  }
+  try { ls().setItem(K.time, JSON.stringify(out)); } catch { ls().removeItem(K.time); }
+}
+
+export function loadTime() {
+  try { return JSON.parse(ls().getItem(K.time) || "{}"); } catch { return {}; }
 }
 
 /** A Map of sha -> text kept in local storage, newest last, capped. */

@@ -11,7 +11,15 @@ each, and the board opens on the project you used last.
 - approve a ticket you've tested, or send notes back;
 - swipe through everything in the project that needs you in **Review**: right to approve or take Claude's pick,
   left to put it off until you next open the deck;
+- review one column at a time, from **Review** on the column or the list above the card. On a planned ticket,
+  right gives it your go, which starts nothing: Claude asks before it builds. Where there's nothing to decide,
+  right opens the ticket;
 - hear any card read aloud.
+
+**Timesheet** shows the project's time for a week, day by day: conversation or machine time, start, end and total.
+Tap a row for its ticket and note. **Whole week**, on the project list, shows every project's time together.
+The two kinds are never added together, because a build can run while you talk. The kit writes the time to
+each repo's `time-log` branch (its WORKFLOW.md, "Time"); the board only reads it.
 
 **Open PRs** lists the project's open pull requests. Tap one to open it on GitHub; the board never
 changes them.
