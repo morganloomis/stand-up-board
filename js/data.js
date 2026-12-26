@@ -1,5 +1,5 @@
 // Reading every installed repo's tickets, and writing the board's answers and approvals back.
-import { summarize, appendEntry, setFields, parseTicket } from "./tickets.js";
+import { summarize, appendEntry, setFields, parseTicket, idOf, nameOf, wordFor } from "./tickets.js";
 
 const MARKER = ".stand-up.yaml";
 const LIVE = /^openspec\/(changes|ideas)\/([a-z0-9][a-z0-9-]*)\/(ticket|conversation)\.md$/;
@@ -7,16 +7,22 @@ const ARCHIVED = /^openspec\/changes\/archive\/((\d{4}-\d{2}-\d{2})-([a-z0-9-]+)
 const ARTIFACTS = ["proposal.md", "design.md", "tasks.md"];
 export const KEEP_ARCHIVED = 8;
 
-function markerName(text) {
-  const m = (text || "").match(/^project:\s*(.*)$/m);
-  return m ? m[1].trim().replace(/^["']|["']$/g, "") : "";
+/** What a project's marker says: its name, and the status words its kit knows (null: a kit from before it said). */
+export function readMarker(text) {
+  const value = (key) => {
+    const m = (text || "").match(new RegExp(`^${key}:\\s*(.*)$`, "m"));
+    return m ? m[1].trim().replace(/^["']|["']$/g, "") : "";
+  };
+  const words = value("statuses").split(/[\s,]+/).filter(Boolean);
+  return { project: value("project"), words: words.length ? words : null };
 }
 
 /** Group a repo tree's ticket files: [{name, place, folder, ticket, conversation, archived}]. */
 export function ticketFiles(tree) {
   const by = new Map();
+  const paths = new Set(tree.map((e) => e.path));
   const add = (key, info, kind, sha) => {
-    if (!by.has(key)) by.set(key, { ...info, ticket: null, conversation: null });
+    if (!by.has(key)) by.set(key, { ...info, ticket: null, conversation: null, planWritten: paths.has(`${info.folder}/tasks.md`) });
     by.get(key)[kind] = sha;
   };
   const archived = [];
@@ -46,9 +52,10 @@ async function readProject(gh, r, onFound) {
   const tree = await gh.tree(r.owner.login, r.name, r.default_branch);
   const marker = tree.find((e) => e.path === MARKER && e.type === "blob");
   if (!marker) return null;
+  const said = readMarker(await gh.blob(r.owner.login, r.name, marker.sha));
   const repo = {
     full: r.full_name, owner: r.owner.login, name: r.name, branch: r.default_branch,
-    project: markerName(await gh.blob(r.owner.login, r.name, marker.sha)) || r.name,
+    project: said.project || r.name, words: said.words,
   };
   onFound(repo);
   const tickets = [];
@@ -57,7 +64,7 @@ async function readProject(gh, r, onFound) {
     try {
       const ticketText = await gh.blob(r.owner.login, r.name, f.ticket);
       const conversationText = f.conversation ? await gh.blob(r.owner.login, r.name, f.conversation) : "";
-      tickets.push({ ...summarize({ repo: r.full_name, name: f.name, place: f.place, ticketText, conversationText, archived: f.archived }), folder: f.folder });
+      tickets.push({ ...summarize({ repo: r.full_name, name: f.name, place: f.place, ticketText, conversationText, archived: f.archived, planWritten: f.planWritten }), folder: f.folder });
     } catch (e) {
       errors.push(`${r.full_name} ${f.name}: ${e.message}`);
     }
@@ -115,25 +122,37 @@ export async function loadArtifacts(gh, repo, ticket) {
 
 /**
  * Write one board action: conversation lines from the maintainer, and optionally ticket fields.
- * `expect` lists the statuses the ticket must still be in; otherwise nothing is written.
+ * `expect` lists the statuses the ticket must still be in; otherwise nothing is written. A status is
+ * written in the project's own word, and left alone where its kit has none for it. Returns the word the
+ * ticket has now.
  */
 export async function act(gh, repo, ticket, { lines = [], fields = null, expect = null, summary }) {
   const base = ticket.folder;
   const msg = `${ticket.name}: ${summary} (board)`;
+  let word = ticket.word;
+  const check = (now) => {              // the same word as when it was read is fine: an answer since may mean more than it says
+    if (expect && now !== ticket.word && !expect.includes(idOf(now))) throw new Error(`it is in ${nameOf(idOf(now))} now, so nothing was changed`);
+  };
+  if (fields && fields.status) {
+    const to = wordFor(fields.status, repo.words);
+    const { status, ...rest } = fields;
+    fields = to ? { ...rest, status: to } : Object.keys(rest).length ? rest : null;
+    if (to) word = to;
+  }
   if (fields) {
     await gh.update(repo.owner, repo.name, `${base}/ticket.md`, repo.branch, (text) => {
       if (text == null) throw new Error("the ticket is gone");
-      const status = parseTicket(text).head.status;
-      if (expect && !expect.includes(status)) throw new Error(`it is ${status} now, so nothing was changed`);
+      check(parseTicket(text).head.status);
       return setFields(text, fields);
     }, msg);
   } else if (expect) {
     const cur = await gh.file(repo.owner, repo.name, `${base}/ticket.md`, repo.branch);
-    const status = cur && parseTicket(cur.text).head.status;
-    if (!cur || !expect.includes(status)) throw new Error(`it is ${status || "gone"} now, so nothing was changed`);
+    if (!cur) throw new Error("the ticket is gone");
+    check(parseTicket(cur.text).head.status);
   }
   if (lines.length) {
     await gh.update(repo.owner, repo.name, `${base}/conversation.md`, repo.branch,
       (text) => appendEntry(text, lines, { who: "maintainer", where: "board" }), msg);
   }
+  return word;
 }

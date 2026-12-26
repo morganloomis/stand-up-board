@@ -1,7 +1,7 @@
 // Ticket files, read and written the same way as tickets.py (stand-up kit).
 // ticket.md: front matter only. conversation.md: dated entries of `Kind: text` lines, only added to.
+import { LIST } from "./statuses.js";
 
-export const STATUSES = ["needs-feedback", "proposed", "testing", "doing", "planned", "todo", "blocked", "approved"];
 export const PRIORITIES = ["high", "medium", "low"];
 export const FIELDS = ["title", "status", "priority", "order", "depends_on", "spoken_summary", "created", "updated"];
 export const KINDS = ["Q", "Question", "Answer", "Request", "Note", "Result", "Try"];
@@ -153,44 +153,62 @@ export function setFields(text, fields, date = new Date()) {
   return writeTicket(t);
 }
 
-// ---------------------------------------------------------------- stages
+// ---------------------------------------------------------------- statuses
 
-export const STAGES = [
-  ["ideas", "Ideas"],
-  ["proposal", "Proposal waiting"],
-  ["planning", "Planning"],
-  ["ready", "Ready to build"],
-  ["building", "Building"],
-  ["needs", "Needs you"],
-  ["testing", "Testing"],
-  ["blocked", "Blocked"],
-  ["done", "Done"],
-];
+/** The board's columns, in order: [id, name]. A status without a column is Claude's own marker. */
+export const COLUMNS = LIST.filter((s) => s.column !== false).map((s) => [s.id, s.name]);
+const NAMES = new Map(LIST.map((s) => [s.id, s.name]));
+const IDS = new Map(LIST.flatMap((s) => [s.id, s.word || s.id, ...s.was].map((w) => [w, s.id])));
 
-export function stageOf(ticket) {
-  switch (ticket.status) {
-    case "todo": return "ideas";
-    case "proposed": return ticket.proposalApproved ? "planning" : "proposal";
-    case "planned": return "ready";
-    case "doing": return "building";
-    case "needs-feedback": return ticket.question ? "needs" : "building";
-    case "testing": return "testing";
-    case "blocked": return "blocked";
-    case "approved": case "archived": return "done";
-    default: return "blocked";
-  }
+export const nameOf = (id) => NAMES.get(id) || id;
+/** A status word from a ticket file, of today's kit or an earlier one, as its id. */
+export const idOf = (word) => IDS.get(word) || word || "";
+
+/** The word for a project's files: one that its own kit knows. An earlier kit doesn't say which it knows, and has no
+ *  word for a proposal that got its OK (null: leave the status as it is). */
+export function wordFor(id, known) {
+  const s = LIST.find((x) => x.id === id);
+  if (!s) return id;
+  if (!known) return id === "in-progress" || id === "canceled" ? null : s.was[0] || s.id;
+  return [s.word || s.id, s.id, ...s.was].find((w) => known.includes(w)) || null;
 }
 
+/** The maintainer put it aside: a note that starts with "Parked", and nothing asked or answered since. */
+function parked(entries) {
+  let out = false;
+  for (const [k, x] of flat(entries)) {
+    if (k === "Note" && /^parked\b/i.test(x)) out = true;
+    else if (["Request", "Question", "Answer", "Q"].includes(k)) out = false;
+  }
+  return out;
+}
+
+/** Where a ticket stands, as tickets.py works it out: an OK or an answer moves it on, wherever it was given. */
+export function statusOf({ word, place, entries, planWritten }) {
+  if (word === "blocked" && parked(entries)) return "triage";
+  const id = idOf(word);
+  const ok = proposalApproved(entries);
+  if (id === "proposal" && ok) return "in-progress";
+  const said = flat(entries).filter(([k]) => ["Question", "Answer", "Note"].includes(k)).at(-1);
+  if (id === "feedback" && said && said[0] === "Answer") {
+    return place === "idea" ? "triage" : planWritten ? "artifacts-ready" : ok ? "in-progress" : "proposal";
+  }
+  return id;
+}
+
+/** Signed off or canceled: nothing waits for it any more. */
+export const closed = (t) => t.archived || t.status === "approved" || t.status === "canceled";
+
 /** A ticket summary for the views, from its two files. */
-export function summarize({ repo, name, place, ticketText, conversationText, archived = false }) {
+export function summarize({ repo, name, place, ticketText, conversationText, archived = false, planWritten = false }) {
   const t = parseTicket(ticketText);
   const entries = [...legacyEntries(t.body), ...parseConversation(conversationText)];
   const raw = openQuestion(entries);
   const q = parseQuestion(raw);
   const out = {
-    repo, name, place,
+    repo, name, place, archived, planWritten,
     title: t.head.title || name,
-    status: archived ? "archived" : t.head.status || "",
+    word: t.head.status || "",
     priority: String(t.head.priority || "medium"),
     order: t.head.order ?? "",
     dependsOn: dependsOn(t.head),
@@ -206,8 +224,10 @@ export function summarize({ repo, name, place, ticketText, conversationText, arc
     go: goGiven(entries),
     result: last(entries, "Result"),
     try: last(entries, "Try"),
+    note: last(entries, "Note"),
   };
-  out.stage = stageOf(out);
+  out.status = statusOf(out);
+  if (archived && out.status !== "canceled") out.status = "approved";     // whatever word it was archived with
   return out;
 }
 
@@ -233,19 +253,21 @@ export function deckCards(tickets, hidden = new Set()) {
   return cards(tickets, hidden, needed);
 }
 
-/** One stage's cards, whether or not they need the maintainer, in the order of its column. */
-export function stageCards(tickets, stage, hidden = new Set()) {
-  return cards(tickets.filter((t) => t.stage === stage), hidden, (t) => needed(t) || (t.status === "planned" && !t.go ? "go" : "look"), false);
+/** One column's cards, whether or not they need the maintainer, in the order of the column. */
+export function columnCards(tickets, status, hidden = new Set()) {
+  return cards(tickets.filter((t) => t.status === status), hidden, (t) => needed(t) || (t.status === "artifacts-ready" && !t.go ? "go" : "look"), false);
 }
 
 function needed(t) {
-  return t.status === "proposed" && !t.proposalApproved ? "proposal"
-    : t.question && !["approved", "archived"].includes(t.status) ? "question"
-      : t.status === "testing" ? "testing" : null;
+  return closed(t) ? null
+    : t.status === "proposal" ? "proposal"
+      : t.question ? "question"
+        : t.status === "testing" ? "testing"
+          : t.status === "feedback" ? "attention" : null;
 }
 
 function cards(tickets, hidden, kind, ranked = true) {
-  const rank = { question: 0, proposal: 1, testing: 2 };
+  const rank = { question: 0, attention: 0, proposal: 1, testing: 2 };
   return tickets
     .map((t) => ({ ticket: t, kind: kind(t), key: `${t.repo}/${t.name}` }))
     .filter((c) => c.kind && !hidden.has(c.key))
@@ -255,7 +277,7 @@ function cards(tickets, hidden, kind, ranked = true) {
 /** What a right swipe does to a card: {fields?, lines?, label} or null (open the ticket instead). */
 export function rightSwipe(card) {
   const t = card.ticket;
-  if (card.kind === "proposal") return { lines: ["Answer: Proposal approved"], label: "Proposal approved" };
+  if (card.kind === "proposal") return { fields: { status: "in-progress" }, lines: ["Answer: Proposal approved"], label: "Proposal approved" };
   if (card.kind === "question") return t.pick ? { lines: [`Answer: ${t.pick}`], label: `Answered: ${t.pick}` } : null;
   if (card.kind === "testing") return { fields: { status: "approved" }, lines: ["Answer: Approved"], label: "Approved" };
   if (card.kind === "go") return { lines: ["Answer: Go"], label: "Go" };

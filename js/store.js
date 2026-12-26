@@ -1,6 +1,6 @@
 // What the board keeps on this device: the token, an optional expiry date, the last project opened, the last board and
 // weeks of time read (for offline) and a cache of file contents by SHA. Nothing here is ever sent anywhere but GitHub.
-const K = { token: "standup.token", expires: "standup.expires", project: "standup.project", snapshot: "standup.snapshot", blobs: "standup.blobs", time: "standup.time" };
+const K = { token: "standup.token", expires: "standup.expires", project: "standup.project", snapshot: "standup.snapshot.2", blobs: "standup.blobs", time: "standup.time" };
 const MAX_BLOBS = 600;
 
 const ls = () => globalThis.localStorage;
@@ -20,6 +20,7 @@ export function saveSnapshot(data) {
 }
 
 export function loadSnapshot() {
+  ls().removeItem("standup.snapshot");          // kept with the columns from before; read again instead
   try { return JSON.parse(ls().getItem(K.snapshot) || "null"); } catch { return null; }
 }
 

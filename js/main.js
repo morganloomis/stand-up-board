@@ -4,8 +4,8 @@ import { settings, saveSnapshot, loadSnapshot, saveTime, loadTime, BlobCache } f
 import { loadBoard, loadArtifacts, loadPulls, act } from "./data.js";
 import { parseRoute, hashOf, projectHash, ticketHash, reviewHash } from "./routes.js";
 import {
-  STAGES, PRIORITIES, compare, deckCards, stageCards, rightSwipe, spoken, stamp,
-  openQuestion, parseQuestion, proposalApproved, goGiven, stageOf, last,
+  COLUMNS, PRIORITIES, compare, deckCards, columnCards, rightSwipe, spoken, stamp,
+  openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last,
 } from "./tickets.js";
 import { timeTree, readWeek, mondayOf, addDays, dayKey, byDay, total, spell, KINDS } from "./time.js";
 import { renderMarkdown } from "./md.js";
@@ -171,7 +171,7 @@ function route() {
   let r = parseRoute(location.hash, settings.project);
   if (!settings.token) r = { screen: "settings" };
   if (r.screen === "project" && r.tab !== "review" && !TABS.some((t) => t.id === r.tab)) r.tab = "tickets";
-  if (r.stage && !STAGES.some(([id]) => id === r.stage)) r.stage = "";
+  if (r.stage && !COLUMNS.some(([id]) => id === r.stage)) r.stage = "";
   state.route = r;
   if (state.pending && (r.screen !== "project" || r.repo !== state.pending.repo)) state.pending.fire();
   if (r.tab !== "review" || r.ticket) state.deck = "";
@@ -266,7 +266,7 @@ function tokenLine() {
 function card(t, { compact = false } = {}) {
   const chips = [h("span", { class: `chip ${t.priority}`, text: t.priority })];
   if (t.question) chips.push(h("span", { class: "chip ask", text: "question" }));
-  if (t.stage === "ready" && t.go) chips.push(h("span", { class: "chip low", text: "your go" }));
+  if (t.status === "artifacts-ready" && t.go) chips.push(h("span", { class: "chip low", text: "your go" }));
   return h("a", { class: "card", href: ticketHash(t.repo, t.name) },
     h("div", { class: "meta" }, ...chips),
     h("div", { class: "title", text: t.title }),
@@ -280,12 +280,11 @@ function renderTickets(repo) {
     h("option", { value: "", text: "Any priority" }),
     ...PRIORITIES.map((p) => h("option", { value: p, text: p, selected: p === state.priority })));
   const n = deckCards(all).length;
-  const cols = STAGES.map(([id, label]) => {
-    const ts = list.filter((t) => t.stage === id).sort(compare);
-    if (!ts.length && ["blocked", "planning"].includes(id)) return null;
+  const cols = COLUMNS.map(([id, label]) => {
+    const ts = list.filter((t) => t.status === id).sort(compare);
     return h("section", { class: `col ${id}` }, h("h2", {}, label, h("span", { class: "count", text: ts.length ? ` ${ts.length}` : "" }),
         ts.length ? h("a", { href: reviewHash(repo.full, id), "aria-label": `Review ${label}`, text: "Review" }) : null),
-      ...ts.map((t) => card(t, { compact: id === "done" })));
+      ...ts.map((t) => card(t, { compact: ts.some(closed) })));
   });
   render(h("div", { class: "filters" }, h("a", { class: n ? "button primary" : "button", href: reviewHash(repo.full), text: n ? `Review (${n})` : "Review" }), prSel),
     all.length ? h("div", { class: "columns" }, ...cols)
@@ -449,30 +448,31 @@ function notes(parts, failed, bad, key) {
   if (bad) out.push(h("p", { class: "muted small", text: "Part of the time log couldn't be read." }));
   const swept = parts.map(({ e }) => e.swept).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0];
   out.push(h("p", { class: "muted small", text: swept
-    ? `App calls and tasks were last logged ${dayName(new Date(swept))} at ${clock(swept)}. Later ones come in overnight.`
-    : "App calls and tasks haven't been logged yet. They come in overnight." }));
+    ? `App calls and tasks were last logged ${dayName(new Date(swept))} at ${clock(swept)}. Later ones come in when a stand-up ends.`
+    : "App calls and tasks haven't been logged yet. They come in when a stand-up ends." }));
   return out;
 }
 
 // ---------------------------------------------------------------- acting
 
-function applyLocal(t, lines, fields) {
+function applyLocal(t, lines, fields, word) {
   t.entries.push({ at: stamp(), who: "maintainer", where: "board", lines: lines.map((l) => { const i = l.indexOf(": "); return [l.slice(0, i), l.slice(i + 2)]; }) });
-  if (fields && fields.status) t.status = fields.status;
   const raw = openQuestion(t.entries);
   Object.assign(t, { rawQuestion: raw, ...(({ text, options, pick, multi }) => ({ question: text, options, pick, multi }))(parseQuestion(raw)) });
   t.proposalApproved = proposalApproved(t.entries);
   t.go = goGiven(t.entries);
   t.result = last(t.entries, "Result");
-  t.stage = stageOf(t);
+  t.note = last(t.entries, "Note");
+  t.word = word;
+  t.status = fields && fields.status ? fields.status : statusOf(t);
 }
 
 async function perform(t, { lines, fields = null, expect = null, summary }) {
   if (state.offline) { toast("Offline: nothing was changed."); return false; }
   try {
-    await act(state.gh, repoOf(t), t, { lines, fields, expect, summary });
+    const word = await act(state.gh, repoOf(t), t, { lines, fields, expect, summary });
     state.acted.set(t.repo, Date.now());
-    applyLocal(t, lines, fields);
+    applyLocal(t, lines, fields, word);
     saveSnapshot(state.data);
     state.route.screen === "projects" ? route() : refreshNav();
     return true;
@@ -504,18 +504,19 @@ function renderDeck(repo, stage = "") {
   const all = ticketsOf(repo.full);
   const pick = h("select", { "aria-label": "Which tickets", onchange: (e) => { location.hash = reviewHash(repo.full, e.target.value); } },
     h("option", { value: "", selected: !stage, text: `Needs you (${deckCards(all).length})` }),
-    ...STAGES.map(([id, label]) => [id, id === "needs" ? "Questions" : label, stageCards(all, id).length]).filter(([id, , n]) => n || id === stage)
+    ...COLUMNS.map(([id, label]) => [id, label, columnCards(all, id).length]).filter(([id, , n]) => n || id === stage)
       .map(([id, label, n]) => h("option", { value: id, selected: id === stage, text: `${label} (${n})` })));
   const back = h("div", { class: "filters" }, h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), pick);
-  const cards = stage ? stageCards(all, stage, state.hidden) : deckCards(all, state.hidden);
+  const cards = stage ? columnCards(all, stage, state.hidden) : deckCards(all, state.hidden);
   if (!cards.length) {
     return render(back, h("div", { class: "deck-empty" }, h("p", { class: "big", text: stage ? "That's all of them." : "Nothing needs you." }),
-      h("p", { class: "muted", text: stage ? "Cards you left for later are back when you open this again." : "Questions, proposals and things to test show here." })));
+      h("p", { class: "muted", text: stage ? "Cards you left for later are back when you open this again." : "Feedback, proposals and things to test show here." })));
   }
   const c = cards[0];
   const t = c.ticket;
   const kindText = { proposal: "Proposal waiting for your OK", question: "Question", testing: "Ready to test",
-    go: "Ready to build", look: t.stage === "ready" ? "Ready to build, you gave your go" : (STAGES.find(([id]) => id === t.stage) || [])[1] }[c.kind];
+    attention: "Needs your attention", go: "Ready to build",
+    look: t.status === "artifacts-ready" ? "Ready to build, you gave your go" : nameOf(t.status) }[c.kind];
   const right = rightSwipe(c);
   const body = [];
   if (c.kind === "question") {
@@ -523,8 +524,10 @@ function renderDeck(repo, stage = "") {
     if (t.options.length) body.push(h("ul", { class: "options" }, ...t.options.map((o) => h("li", { class: o === t.pick ? "pick" : "", text: o === t.pick ? `${o} (Claude's pick)` : o }))));
   } else if (c.kind === "testing" && t.try) {
     body.push(h("p", {}, h("strong", { text: "Try: " }), t.try));
-  } else if (t.stage === "ready") {
-    const waits = t.dependsOn.filter((d) => all.some((x) => x.name === d && x.stage !== "done"));
+  } else if (c.kind === "attention" && t.note) {
+    body.push(h("p", { text: t.note }));
+  } else if (t.status === "artifacts-ready") {
+    const waits = t.dependsOn.filter((d) => all.some((x) => x.name === d && !closed(x)));
     if (waits.length) body.push(h("p", {}, h("strong", { text: "Waits for: " }), waits.join(", ")));
     if (c.kind === "go") body.push(h("p", { class: "muted", text: "A go doesn't start anything. Claude asks before it builds." }));
   }
@@ -541,7 +544,7 @@ function renderDeck(repo, stage = "") {
     again();
     later(t.repo, `${t.title}: ${right.label}`, () => perform(t, {
       lines: right.lines, fields: right.fields || null, summary: right.label.toLowerCase(),
-      expect: c.kind === "testing" ? ["testing"] : c.kind === "proposal" ? ["proposed"] : c.kind === "go" ? ["planned"] : null,
+      expect: c.kind === "testing" ? ["testing"] : c.kind === "proposal" ? ["proposal"] : c.kind === "go" ? ["artifacts-ready"] : null,
     }).then((ok) => { if (!ok) state.hidden.delete(c.key); again(); return ok; }), () => { state.hidden.delete(c.key); again(); });
   };
   swipeable(el, go);
@@ -583,7 +586,7 @@ function swipeable(el, go) {
 function renderTicket(repo, name) {
   const t = ticketsOf(repo.full).find((x) => x.name === name);
   if (!t) return render(h("p", { text: "That ticket isn't on the board any more." }), h("a", { href: projectHash(repo.full), text: `Back to ${repo.project}` }));
-  const status = h("span", { class: "chip", text: t.status });
+  const status = h("span", { class: "chip", text: nameOf(t.status) });
   const parts = [
     h("div", { class: "meta" }, h("span", { class: `chip ${t.priority}`, text: t.priority }), status,
       h("button", { class: "icon", title: "Read aloud", "aria-label": "Read aloud", text: "\ud83d\udd0a", onclick: () => speak(t) })),
@@ -592,30 +595,35 @@ function renderTicket(repo, name) {
   ];
   const done = () => { if (state.route.repo === repo.full && state.route.ticket === name) renderTicket(repo, name); };
 
-  if (t.question && !["approved", "archived"].includes(t.status)) parts.push(questionBox(t, done));
-  if (t.status === "proposed" && !t.proposalApproved) {
+  if (t.question && !closed(t)) parts.push(questionBox(t, done));
+  if (t.status === "feedback" && !t.question) {
+    parts.push(decisionBox(t.note ? `Needs your attention: ${t.note}` : "Needs your attention.", [],
+      (note) => perform(t, { lines: [`Answer: ${note}`], expect: ["feedback"], summary: "answered" }), done, "Your notes are the answer: Claude goes on from them."));
+  }
+  if (t.status === "proposal") {
     parts.push(decisionBox("The proposal waits for your OK. Approving lets Claude write the design, specs and tasks.", [
-      ["Approve proposal", () => perform(t, { lines: ["Answer: Proposal approved"], expect: ["proposed"], summary: "proposal approved" })],
+      ["Approve proposal", () => perform(t, { lines: ["Answer: Proposal approved"], fields: { status: "in-progress" }, expect: ["proposal"], summary: "proposal approved" })],
     ], (note) => perform(t, { lines: [`Note: ${note}`], summary: "notes on the proposal" }), done));
   }
   if (t.status === "testing") {
     parts.push(decisionBox(t.try ? `To try: ${t.try}` : "Ready to test at the desk.", [
       ["Approve", () => perform(t, { lines: ["Answer: Approved"], fields: { status: "approved" }, expect: ["testing"], summary: "approved" })],
-    ], (note) => perform(t, { lines: [`Note: ${note}`], fields: { status: "planned" }, expect: ["testing"], summary: "notes from testing" }), done,
+    ], (note) => perform(t, { lines: [`Note: ${note}`], fields: { status: "artifacts-ready" }, expect: ["testing"], summary: "notes from testing" }), done,
     "Notes send it back to be fixed."));
   }
-  if (t.status === "planned" && !t.question) {
+  if (t.status === "artifacts-ready" && !t.question) {
     parts.push(decisionBox(t.go ? "You gave this your go. Claude asks before it builds." : "Planned and ready to build. A go doesn't start anything: Claude asks before it builds.",
-      t.go ? [] : [["Go", () => perform(t, { lines: ["Answer: Go"], expect: ["planned"], summary: "go" })]],
-      (note) => perform(t, { lines: [`Note: ${note}`], expect: ["planned"], summary: "notes on the plan" }), done, t.go ? "Notes take the go back." : ""));
+      t.go ? [] : [["Go", () => perform(t, { lines: ["Answer: Go"], expect: ["artifacts-ready"], summary: "go" })]],
+      (note) => perform(t, { lines: [`Note: ${note}`], expect: ["artifacts-ready"], summary: "notes on the plan" }), done, t.go ? "Notes take the go back." : ""));
   }
-  if (t.status === "approved") parts.push(h("p", { class: "muted", text: "Approved. The next Claude session archives it." }));
+  if (t.status === "in-progress") parts.push(h("p", { class: "muted", text: "Claude is on it: its plan is being written, or it is being built. It comes back in Artifacts ready, Feedback or Testing." }));
+  if (t.status === "approved" && !t.archived) parts.push(h("p", { class: "muted", text: "Approved. The next Claude session archives it." }));
 
   const arts = h("div", { class: "artifacts" }, h("p", { class: "muted", text: "Reading the change\u2026" }));
   if (t.place === "change" || t.place === "archive") {
     loadArtifacts(state.gh, repo, t).then((files) => {
       const names = Object.keys(files);
-      arts.replaceChildren(...(names.length ? names.map((n) => h("details", { open: n === "proposal.md" && t.stage === "proposal" },
+      arts.replaceChildren(...(names.length ? names.map((n) => h("details", { open: n === "proposal.md" && t.status === "proposal" },
         h("summary", { text: n.replace(".md", "") }), renderMarkdown(files[n]))) : [h("p", { class: "muted", text: "No proposal yet." })]));
     }).catch(() => arts.replaceChildren(h("p", { class: "muted", text: "Couldn't read the change's files." })));
   } else arts.replaceChildren(h("p", { class: "muted", text: "An idea: no proposal yet." }));
@@ -649,9 +657,9 @@ function decisionBox(text, buttons, onNote, done, noteHint = "") {
   const box = h("section", { class: "decide" }, h("p", { text }));
   const lock = (on) => box.querySelectorAll("button, textarea").forEach((b) => { b.disabled = on; });
   const run = async (fn, msg) => { lock(true); if (await fn()) { toast(msg); done(); } else lock(false); };
-  box.append(h("div", { class: "row" }, ...buttons.map(([label, fn]) => h("button", { class: "primary", text: label, onclick: () => run(fn, `${label}: saved.`) }))),
+  box.append(...[buttons.length ? h("div", { class: "row" }, ...buttons.map(([label, fn]) => h("button", { class: "primary", text: label, onclick: () => run(fn, `${label}: saved.`) }))) : null,
     note, noteHint ? h("p", { class: "muted small", text: noteHint }) : null,
-    h("button", { text: "Send notes", onclick: () => note.value.trim() && run(() => onNote(note.value.trim()), "Notes saved.") }));
+    h("button", { text: "Send notes", onclick: () => note.value.trim() && run(() => onNote(note.value.trim()), "Notes saved.") })].filter(Boolean));
   return box;
 }
 

@@ -1,7 +1,7 @@
 // Addresses: which project, tab or ticket the part after # names. Old forms still open.
 const NAME = "[A-Za-z0-9._-]+";
 const PROJECT = new RegExp(`^#/p/(${NAME})/(${NAME})(?:/(.*))?$`);
-const REVIEW = /^review\/([a-z]+)$/;
+const REVIEW = /^review\/([a-z-]+)$/;
 const TICKET = /^t\/([a-z0-9-]+)$/;
 const OLD_TICKET = /^#\/t\/([^/]+(?:\/[^/]+)?)\/([a-z0-9-]+)$/;
 

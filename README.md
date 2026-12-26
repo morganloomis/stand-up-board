@@ -4,14 +4,16 @@ A web app for the stand-up voice ticket kit. Choose a project, which is any GitH
 installed, and it shows that project in tabs. The project list says how many things need you in
 each, and the board opens on the project you used last.
 
-**Tickets** shows the project's tickets by OpenSpec stage, and lets you:
+**Tickets** shows the project's tickets in seven columns: Triage, Proposal, Artifacts ready, Feedback, Testing,
+Approved and Canceled. A ticket Claude is working on is on none of them until it needs you or is ready to
+test. It lets you:
 
 - answer Claude's questions with a tap (buttons, or checkboxes when several answers fit);
 - approve a proposal, so Claude can write the design, specs and tasks;
 - approve a ticket you've tested, or send notes back;
 - swipe through everything in the project that needs you in **Review**: right to approve or take Claude's pick,
   left to put it off until you next open the deck;
-- review one column at a time, from **Review** on the column or the list above the card. On a planned ticket,
+- review one column at a time, from **Review** on the column or the list above the card. On a ticket that is ready to build,
   right gives it your go, which starts nothing: Claude asks before it builds. Where there's nothing to decide,
   right opens the ticket;
 - hear any card read aloud.
