@@ -14,6 +14,8 @@ test. It lets you:
 - tick your own checks, the tasks marked **Maintainer:**, in a ticket's task list. A few ticks close together are saved as one
   commit. Claude's tasks are grayed out, and so is the whole list while Claude is on the ticket. When the work is on a
   branch that isn't merged yet, the list and your ticks are that branch's, and the page says so;
+- add a ticket with **New ticket** on the Tickets tab: a title, details and a priority. It starts in Triage, and Claude writes
+  its draft proposal at the next stand-up. What you type stays on the device until it is saved;
 - move a ticket to another column from the status at the top of its page, with a line to say why and a few seconds to undo.
   From then on it stays there: an OK you gave before doesn't move it on;
 - answer Claude's questions with a tap (buttons, or checkboxes when several answers fit), or in your own words;
@@ -33,7 +35,7 @@ The board never shows a ticket that is out of date. It asks GitHub what changed,
 each of the others as it is read, eight files at a time. A bar under the tabs shows how far it is, and until it is
 done the counts say "so far". With no connection it shows everything as last read, with a line that says so.
 
-**Timesheet** shows the project's time for a week, one line for each day with its conversation total and its machine
+**Timesheet** shows the project's time for a week from Sunday, one line for each day with its conversation total and its machine
 total. Tap a line for the single starts and ends, and one of those for its ticket and note. **Whole week**, on the
 project list, shows every project: a line for each one under each day.
 The two kinds are never added together, because a build can run while you talk. The kit writes the time to

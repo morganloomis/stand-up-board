@@ -1,6 +1,6 @@
-// What the board keeps on this device: the token, an optional expiry date, the last project opened, the last board and
+// What the board keeps on this device: the token, a new ticket being typed, an optional expiry date, the last project opened, the last board and
 // weeks of time read (for offline) and a cache of file contents by SHA. Nothing here is ever sent anywhere but GitHub.
-const K = { token: "standup.token", expires: "standup.expires", project: "standup.project", snapshot: "standup.snapshot.2", blobs: "standup.blobs", time: "standup.time" };
+const K = { token: "standup.token", expires: "standup.expires", project: "standup.project", snapshot: "standup.snapshot.2", blobs: "standup.blobs", time: "standup.time", drafts: "standup.drafts" };
 const MAX_BLOBS = 1500;
 
 const ls = () => globalThis.localStorage;
@@ -24,9 +24,17 @@ export function loadSnapshot() {
   try { return JSON.parse(ls().getItem(K.snapshot) || "null"); } catch { return null; }
 }
 
+/** New tickets being typed: {repo: {title, details, priority, name}}. `name` once the first of its files is saved. */
+export const drafts = {
+  all() { try { return JSON.parse(ls().getItem(K.drafts) || "{}"); } catch { return {}; } },
+  get(repo) { return this.all()[repo] || { title: "", details: "", priority: "medium", name: "" }; },
+  set(repo, d) { try { ls().setItem(K.drafts, JSON.stringify({ ...this.all(), [repo]: d })); } catch { /* full */ } },
+  clear(repo) { const { [repo]: gone, ...rest } = this.all(); ls().setItem(K.drafts, JSON.stringify(rest)); },
+};
+
 const KEEP_WEEKS = 4;
 
-/** The weeks of time read last: {repo: {swept, weeks: {monday: {at, rows}}}}, a few for each project. */
+/** The weeks of time read last: {repo: {swept, weeks: {its first day: {at, rows}}}}, a few for each project. */
 export function saveTime(all) {
   const out = {};
   for (const [repo, e] of all) {

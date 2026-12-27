@@ -41,7 +41,7 @@ export function parseTicket(text) {
 function formatValue(key, value) {
   if (Array.isArray(value)) return `[${value.join(", ")}]`;
   value = String(value ?? "");
-  if (key === "spoken_summary" || (value && !/^\w[^"#:\\[\]]*$/.test(value))) return JSON.stringify(value);
+  if (key === "spoken_summary" || (value && !/^[\p{L}\p{N}_][^"#:\\[\]]*$/u.test(value))) return JSON.stringify(value);
   return value;
 }
 
@@ -209,6 +209,33 @@ export function setFields(text, fields, date = new Date()) {
   const t = parseTicket(text);
   Object.assign(t.head, fields, { updated: today(date) });
   return writeTicket(t);
+}
+
+// ---------------------------------------------------------------- a new ticket
+
+const SMALL = new Set(("a an the to of for in on at and or but with from by as it its is are be been was were do does can could should would will shall may "
+  + "might i we you me my our your this that these those there here so if when please just also have has had want need").split(" "));
+
+/** A folder name for a title, as `tickets new` takes them: its first four words that say something. `taken` are the names there are. */
+export function nameFor(title, taken = new Set()) {
+  const all = title.normalize("NFKD").replace(/[\u0300-\u036f'\u2019]/g, "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const said = all.filter((w) => !SMALL.has(w));
+  const name = (said.length ? said : all).slice(0, 4).join("-").slice(0, 60).replace(/-$/, "") || "ticket";
+  for (let n = 1; ; n++) {
+    const it = n === 1 ? name : `${name}-${n}`;
+    if (it !== "archive" && !taken.has(it)) return it;
+  }
+}
+
+/** The two files of a new idea, as `tickets new` writes them. `word` is the project's own for Triage. */
+export function newTicket({ title, details = "", priority = "medium" }, word = "triage", date = new Date()) {
+  title = title.split(/\s+/).join(" ").trim();
+  const said = details.split("\n").map((l) => l.trim()).filter(Boolean);
+  const head = { title, status: word, priority, order: "", depends_on: [], spoken_summary: "", created: today(date), updated: today(date) };
+  return {
+    ticket: writeTicket({ head, order: [], body: "", eol: "\n" }),
+    conversation: appendEntry("", (said.length ? said : [title]).map((l) => `Request: ${l}`), { date }),
+  };
 }
 
 // ---------------------------------------------------------------- statuses

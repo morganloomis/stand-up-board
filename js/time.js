@@ -7,7 +7,8 @@ export const KINDS = ["conversation", "machine"];
 const day = (d, n = 0) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
 /** 2026-12-25 in the device's own calendar. */
 export const dayKey = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-export const mondayOf = (d) => day(d, -((d.getDay() + 6) % 7));
+/** The first day of a week: the Sunday on or before `d`. The kit's `clock report` has the same. */
+export const weekOf = (d) => day(d, -d.getDay());
 export const addDays = day;
 
 /** Rows of a CSV file as objects, quoted fields included. */
@@ -40,18 +41,18 @@ function shown(r) {
 }
 
 /** The files on the branch that can hold rows of the week: a day either side, for other time zones. */
-export function weekFiles(tree, monday) {
-  const from = dayKey(day(monday, -1)), to = dayKey(day(monday, 7));
+export function weekFiles(tree, sunday) {
+  const from = dayKey(day(sunday, -1)), to = dayKey(day(sunday, 7));
   return tree.filter((e) => { const m = e.type === "blob" && e.path.match(FILE); return m && m[1] >= from && m[1] <= to; });
 }
 
 export const timeTree = (gh, repo) => gh.tree(repo.owner, repo.name, BRANCH);
 
 /** One repo's week by the device's clock: {rows, swept, bad}. `swept` is when the app's time was last logged. */
-export async function readWeek(gh, repo, tree, monday) {
+export async function readWeek(gh, repo, tree, sunday) {
   const text = (e) => gh.blob(repo.owner, repo.name, e.sha);
   const sweeps = tree.find((e) => e.path === SWEEPS);
-  const [log, ...files] = await Promise.all([sweeps ? text(sweeps) : "", ...weekFiles(tree, monday).map(text)]);
+  const [log, ...files] = await Promise.all([sweeps ? text(sweeps) : "", ...weekFiles(tree, sunday).map(text)]);
   const by = new Map();
   let bad = 0;
   for (const f of files) {
@@ -62,8 +63,8 @@ export async function readWeek(gh, repo, tree, monday) {
       else by.set(r.id, r);
     }
   }
-  const next = day(monday, 7);
-  const rows = [...by.values()].filter((r) => { const s = new Date(r.start); return s >= monday && s < next; });
+  const next = day(sunday, 7);
+  const rows = [...by.values()].filter((r) => { const s = new Date(r.start); return s >= sunday && s < next; });
   const swept = parseCsv(log).map((s) => s.at).filter((at) => !isNaN(new Date(at))).sort((a, b) => new Date(a) - new Date(b)).pop() || "";
   return { rows, swept, bad };
 }

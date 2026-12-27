@@ -1,5 +1,5 @@
 // Reading every installed repo's tickets, and writing the board's answers and approvals back.
-import { summarize, appendEntry, setFields, setTicks, parseTicket, idOf, nameOf, wordFor } from "./tickets.js";
+import { summarize, appendEntry, setFields, setTicks, parseTicket, idOf, nameOf, wordFor, nameFor, newTicket } from "./tickets.js";
 
 const MARKER = ".stand-up.yaml";
 const LIVE = /^openspec\/(changes|ideas)\/([a-z0-9][a-z0-9-]*)\/(ticket|conversation)\.md$/;
@@ -174,6 +174,38 @@ export async function loadArtifacts(gh, repo, ticket) {
   const there = open ? await get("tasks.md", open) : null;
   if (there) files["tasks.md"] = there.text;
   return { files, branch: there ? open : "" };
+}
+
+const FOLDER = /^openspec\/(?:changes|ideas)\/(?:archive\/(?:\d{4}-\d{2}-\d{2}-)?)?([^/]+)\//;
+
+/**
+ * Make a ticket, in Triage: {title, details, priority, name}. Its history goes first, because a folder without
+ * ticket.md is no ticket. `name` is the folder of a try that only got that far, and `onName` says it as soon as it did.
+ * Never writes over a file of another ticket. Returns the ticket as the board shows it.
+ */
+export async function addTicket(gh, repo, draft, onName = nothing) {
+  const word = wordFor("triage", repo.words);
+  if (!word) throw new Error("this project's stand-up kit has no Triage");
+  let mine = draft.name;
+  for (let attempt = 0; ; attempt++) {
+    const files = new Map((await gh.tree(repo.owner, repo.name, repo.branch)).filter((e) => e.type === "blob").map((e) => [e.path, e.sha]));
+    if (!files.size) throw new Error("the project's files can't be read");
+    const begun = mine && files.has(`openspec/ideas/${mine}/conversation.md`) && !files.has(`openspec/ideas/${mine}/ticket.md`);
+    const taken = new Set([...files.keys()].map((p) => (p.match(FOLDER) || [])[1]).filter((x) => x && !(begun && x === mine)));
+    const name = begun ? mine : nameFor(draft.title, taken);
+    const folder = `openspec/ideas/${name}`, msg = `${name}: new ticket (board)`;
+    const text = newTicket(draft, word);
+    const write = (path, body) => gh.put(repo.owner, repo.name, `${folder}/${path}`, repo.branch, body, files.get(`${folder}/${path}`) || null, msg);
+    try {
+      await write("conversation.md", text.conversation);
+      onName(mine = name);
+      await write("ticket.md", text.ticket);
+      return { ...summarize({ repo: repo.full, name, place: "idea", ticketText: text.ticket, conversationText: text.conversation, archived: false, planWritten: false }), folder, proposalSha: null };
+    } catch (e) {
+      if (attempt < 2 && (e.status === 409 || e.status === 422)) continue;        // somebody was faster: look again
+      throw e;
+    }
+  }
 }
 
 /** Save the maintainer's ticks, a Map of task text -> done, in one commit on `branch`. The file is read again first, and

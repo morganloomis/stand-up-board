@@ -7,6 +7,7 @@ const OLD_TICKET = /^#\/t\/([^/]+(?:\/[^/]+)?)\/([a-z0-9-]+)$/;
 
 export const projectHash = (repo, tab = "tickets") => `#/p/${repo}/${tab}`;
 export const reviewHash = (repo, stage = "") => projectHash(repo, stage ? `review/${stage}` : "review");
+export const newHash = (repo) => projectHash(repo, "new");
 export const ticketHash = (repo, name) => `#/p/${repo}/t/${name}`;
 
 function decode(s) { try { return decodeURIComponent(s); } catch { return ""; } }

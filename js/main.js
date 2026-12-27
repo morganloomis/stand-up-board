@@ -1,14 +1,14 @@
 // The stand-up board: choose a project, then its tickets, review deck, answers, timesheet and open pull requests.
 import { GitHub } from "./github.js";
-import { settings, saveSnapshot, loadSnapshot, saveTime, loadTime, BlobCache } from "./store.js";
-import { loadBoard, loadArtifacts, loadPulls, act, saveTicks } from "./data.js";
-import { parseRoute, hashOf, projectHash, ticketHash, reviewHash } from "./routes.js";
+import { settings, drafts, saveSnapshot, loadSnapshot, saveTime, loadTime, BlobCache } from "./store.js";
+import { loadBoard, loadArtifacts, loadPulls, act, saveTicks, addTicket } from "./data.js";
+import { parseRoute, hashOf, projectHash, ticketHash, reviewHash, newHash } from "./routes.js";
 import {
   COLUMNS, PRIORITIES, compare, deckCards, columnCards, rightSwipe, spoken, stamp,
   openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last, asks, standing, latest,
   proposalQuestions, unanswered, pickedOption, dependencies, waitsFor, planTasks, movesFor, moveMeans, moveTo,
 } from "./tickets.js";
-import { timeTree, readWeek, mondayOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
+import { timeTree, readWeek, weekOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
 import { renderMarkdown } from "./md.js";
 
 const UNDO_MS = 5000;
@@ -18,13 +18,14 @@ const TOKENS = "https://github.com/settings/personal-access-tokens";
 const state = {
   gh: null, data: null, offline: false, loading: false, priority: "", hidden: new Set(), pending: null,
   route: { screen: "projects" }, deck: "", dragging: false, pulls: new Map(), acted: new Map(), problem: "",
-  time: new Map(), monday: null, opened: new Set(),
+  time: new Map(), week: null, opened: new Set(),
   // while GitHub is read: per project {done, files (null until its list is in), waiting}; and what to draw, and when
   reading: new Map(), drawing: null, drew: 0, due: false, late: false, shown: null, top: "",
   // a proposal's questions: the ones answered on its card that aren't written yet, and the files asked for
   given: new Map(), asked: new Map(),
   ticks: new Map(),                     // task lists that were on screen, with the ticks that aren't saved yet
   moving: new Map(),                    // tickets whose move by hand still has its Undo: the status they go to
+  adding: new Set(),                    // projects a new ticket is being saved to
   unfolded: { of: "", names: new Set() },          // the files that are open on a ticket's page
 };
 const blobs = new BlobCache();
@@ -229,7 +230,7 @@ function redraw() {
 // ---------------------------------------------------------------- frame
 
 const TABS = [
-  { id: "tickets", label: "Tickets", draw: renderTickets, also: ["review"] },
+  { id: "tickets", label: "Tickets", draw: renderTickets, also: ["review", "new"] },
   { id: "time", label: "Timesheet", draw: renderTimesheet },
   { id: "prs", label: "Open PRs", draw: renderPulls },
 ];
@@ -294,7 +295,7 @@ function route() {
   const was = state.route;
   let r = parseRoute(location.hash, settings.project);
   if (!settings.token) r = { screen: "settings" };
-  if (r.screen === "project" && r.tab !== "review" && !TABS.some((t) => t.id === r.tab)) r.tab = "tickets";
+  if (r.screen === "project" && !["review", "new"].includes(r.tab) && !TABS.some((t) => t.id === r.tab)) r.tab = "tickets";
   if (r.stage && !COLUMNS.some(([id]) => id === r.stage)) r.stage = "";
   state.route = r;
   if (state.gh && r.repo) state.gh.queue.first = r.repo;
@@ -321,6 +322,10 @@ function route() {
   if (location.hash !== hashOf(r)) history.replaceState(null, "", hashOf(r));
   if (r.ticket) return renderTicket(repo, r.ticket);
   if (r.tab === "review") return renderDeck(repo, r.stage);
+  if (r.tab === "new") {
+    const form = was.tab === "new" && was.repo === r.repo && $app.querySelector(".form");       // drawn again only when that changes it
+    return form && form.dataset.offline === String(state.offline) ? refreshNav() : renderNew(repo);
+  }
   return TABS.find((t) => t.id === r.tab).draw(repo);
 }
 
@@ -423,9 +428,62 @@ function renderTickets(repo) {
       ...ts.map((t) => card(t, { compact: ts.some(closed) })));
   });
   const reading = state.reading.has(repo.full);
-  renderList(`tickets ${repo.full}`, h("div", { class: "filters", "data-keep": "filters" }, h("a", { class: n ? "button primary" : "button", href: reviewHash(repo.full), "data-keep": "review", text: n ? `Review (${soFar(repo.full, n)})` : "Review" }), prSel),
+  renderList(`tickets ${repo.full}`, h("div", { class: "filters", "data-keep": "filters" }, h("a", { class: n ? "button primary" : "button", href: reviewHash(repo.full), "data-keep": "review", text: n ? `Review (${soFar(repo.full, n)})` : "Review" }),
+      h("a", { class: "button", href: newHash(repo.full), "data-keep": "new", text: "New ticket" }), prSel),
     all.length ? h("div", { class: "columns", "data-keep": "columns" }, ...cols)
       : h("p", { class: "muted center", text: reading ? "Reading your tickets\u2026" : repo.read === false ? "This project couldn't be read. Try Read again." : "No tickets yet." }));
+}
+
+// ---------------------------------------------------------------- a new ticket
+
+/** The form for a new ticket. What is typed is kept on the device until it is saved. */
+function renderNew(repo) {
+  const d = drafts.get(repo.full);
+  const busy = () => state.adding.has(repo.full);
+  const title = h("input", { id: "new-title", maxlength: 140, autocomplete: "off", value: d.title });
+  const details = h("textarea", { id: "new-details", rows: 6 });
+  details.value = d.details;
+  const priority = h("select", { id: "new-priority" }, ...PRIORITIES.map((p) => h("option", { value: p, text: p, selected: p === d.priority })));
+  const add = h("button", { class: "primary", id: "new-add" });
+  const clear = h("button", { text: "Clear" });
+  const look = () => {
+    for (const x of [title, details, priority]) x.disabled = busy();
+    add.textContent = busy() ? "Saving\u2026" : "Add ticket";
+    add.disabled = busy() || state.offline || !title.value.trim();
+    clear.disabled = busy() || !(title.value || details.value);
+  };
+  const keep = () => { Object.assign(d, { title: title.value, details: details.value, priority: priority.value }); drafts.set(repo.full, d); look(); };
+  for (const x of [title, details, priority]) x.addEventListener("input", keep);
+  clear.addEventListener("click", () => { drafts.clear(repo.full); renderNew(repo); });
+  add.addEventListener("click", async () => {
+    if (add.disabled || !state.gh) return;
+    keep();
+    state.adding.add(repo.full);
+    look();
+    const here = () => state.route.tab === "new" && state.route.repo === repo.full;
+    try {
+      const t = await addTicket(state.gh, repo, d, (name) => { d.name = name; drafts.set(repo.full, d); });
+      drafts.clear(repo.full);
+      state.adding.delete(repo.full);
+      if (state.data) {                                    // unless the token was forgotten meanwhile
+        state.acted.set(id(t), Date.now());
+        state.data.tickets = [...state.data.tickets.filter((x) => id(x) !== id(t)), t];
+        remember();
+      }
+      toast("Added to Triage.");
+      if (here()) location.hash = ticketHash(repo.full, t.name); else redraw();
+    } catch (e) {
+      state.adding.delete(repo.full);
+      toast(`Not saved: ${e.message}. What you typed is still here.`, { ms: 7000 });
+      if (here()) $app.contains(add) ? look() : renderNew(repo);
+    }
+  });
+  look();
+  render(h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), h("h1", { text: "New ticket" }),
+    h("div", { class: "form", "data-offline": String(state.offline) }, h("label", { for: "new-title", text: "Title" }), title, h("label", { for: "new-details", text: "Details" }), details,
+      h("label", { for: "new-priority", text: "Priority" }), priority,
+      h("p", { class: "muted small", text: state.offline ? "Offline: it can be added once GitHub can be reached. What you type is kept." : "It starts in Triage. Claude writes its draft proposal at the next stand-up." }),
+      h("div", { class: "row" }, add, clear)));
 }
 
 // ---------------------------------------------------------------- open pull requests
@@ -493,8 +551,8 @@ function timeOf(repo) {
 }
 
 /** Read a repo's week unless that was just done, then draw it if it is still on screen. */
-async function readTime(repo, monday) {
-  const e = timeOf(repo), key = dayKey(monday);
+async function readTime(repo, sunday) {
+  const e = timeOf(repo), key = dayKey(sunday);
   const fresh = Date.now() - e.at < TIME_FRESH_MS;
   if (e.busy.has(key) || (fresh && (e.problem || (e.weeks[key] && e.weeks[key].at >= e.at)))) return;
   if (!state.gh) state.gh = new GitHub(settings.token, { blobCache: blobs });
@@ -502,7 +560,7 @@ async function readTime(repo, monday) {
   e.busy.add(key);
   try {
     if (!fresh || !e.tree) { e.tree = await timeTree(gh, repo); e.at = Date.now(); }
-    const got = await readWeek(gh, repo, e.tree, monday);
+    const got = await readWeek(gh, repo, e.tree, sunday);
     Object.assign(e, { swept: got.swept, problem: "" });
     e.weeks[key] = { at: Date.now(), rows: got.rows, bad: got.bad };
     if (state.time.get(repo.full) === e) { saveTime(state.time); blobs.save(); }
@@ -518,23 +576,23 @@ function renderTimesheet(repo) { timesheet([repo], false); }
 function renderWeek() { timesheet(state.data ? state.data.repos : [], true); }
 
 function timesheet(repos, whole) {
-  const now = mondayOf(new Date());
-  if (!state.monday || state.monday > now) state.monday = now;
-  const monday = state.monday, key = dayKey(monday), sunday = addDays(monday, 6);
-  for (const r of repos) readTime(r, monday);
+  const now = weekOf(new Date());
+  if (!state.week || state.week > now) state.week = now;
+  const sunday = state.week, key = dayKey(sunday), saturday = addDays(sunday, 6);
+  for (const r of repos) readTime(r, sunday);
   const parts = repos.map((repo) => ({ repo, e: timeOf(repo) }));
   const rows = parts.flatMap(({ repo, e }) => ((e.weeks[key] || {}).rows || []).map((r) => ({ ...r, repo })));
   const reading = parts.filter(({ e }) => e.busy.has(key) && !e.weeks[key]);
   const failed = parts.filter(({ e }) => e.problem);
   const bad = parts.some(({ e }) => (e.weeks[key] || {}).bad);
-  const move = (n) => { state.monday = addDays(monday, n); route(); };
-  const title = `${monday.toLocaleDateString([], { day: "numeric", month: "short" })} to ${sunday.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`;
-  const isNow = +monday === +now;
+  const move = (n) => { state.week = addDays(sunday, n); route(); };
+  const title = `${sunday.toLocaleDateString([], { day: "numeric", month: "short" })} to ${saturday.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`;
+  const isNow = +sunday === +now;
   render(
     h("h1", { text: whole ? "Whole week" : "Timesheet" }),
     h("div", { class: "week" },
       h("button", { class: "icon", "aria-label": "Earlier week", text: "\u2039", onclick: () => move(-7) }),
-      h("div", { class: "which" }, h("strong", { text: isNow ? "This week" : title }), isNow ? h("span", { class: "muted small", text: title }) : h("button", { class: "link", text: "This week", onclick: () => { state.monday = now; route(); } })),
+      h("div", { class: "which" }, h("strong", { text: isNow ? "This week" : title }), isNow ? h("span", { class: "muted small", text: title }) : h("button", { class: "link", text: "This week", onclick: () => { state.week = now; route(); } })),
       h("button", { class: "icon", "aria-label": "Later week", text: "\u203a", disabled: isNow, onclick: () => move(7) })),
     rows.length ? h("p", { class: "totals" }, ...totals(rows)) : null,
     rows.length ? h("div", { class: whole ? "sheet whole" : "sheet" },
