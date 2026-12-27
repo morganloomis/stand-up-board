@@ -12,7 +12,7 @@
 html, body { margin: 0; background: var(--bg); color: var(--text);
   font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 a { color: var(--accent); }
-main { padding: 12px 14px 96px; max-width: 1400px; margin: 0 auto; }
+main { overflow-wrap: break-word; padding: 12px 14px 96px; max-width: 1400px; margin: 0 auto; }
 h1 { font-size: 1.35rem; margin: .3em 0; }
 h2 { font-size: 1rem; margin: 1.2em 0 .4em; }
 nav { position: sticky; top: 0; z-index: 5; background: var(--panel); border-bottom: 1px solid var(--line); }
@@ -44,6 +44,8 @@ button:disabled { opacity: .5; cursor: default; }
 input, select, textarea { font: inherit; width: 100%; padding: 10px; border-radius: 10px;
   border: 1px solid var(--line); background: var(--panel); color: var(--text); margin: 4px 0 10px; }
 select { width: auto; }
+select.status { margin: 0; padding: 7px 10px; border-radius: 999px; font-size: .92rem; }
+select.status:disabled { opacity: .6; }
 label { display: block; font-weight: 600; margin-top: 8px; }
 label.check { font-weight: 400; display: flex; gap: 10px; align-items: center; padding: 6px 0; }
 label.check input { width: auto; margin: 0; transform: scale(1.3); }
@@ -144,6 +146,15 @@ summary { cursor: pointer; font-weight: 600; }
 .md h2, .md h3, .md h4, .md h5 { margin: 1em 0 .3em; }
 .md pre { overflow-x: auto; background: var(--bg); padding: 8px; border-radius: 8px; font-size: .85rem; }
 .md code { font-size: .9em; }
+.md { overflow-wrap: anywhere; }
+.md ul:has(> li.task) { padding-left: 1.2em; }
+.md li.task { list-style: none; margin-left: -1.2em; }
+.md li.task label { font-weight: 400; display: flex; gap: 12px; align-items: flex-start; margin: 0; padding: 7px 0; cursor: pointer; }
+.md li.task input { flex: none; width: 24px; height: 24px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+.md li.task span { min-width: 0; overflow-wrap: anywhere; }
+.md li.task label:has(input:disabled), .md li.task input:disabled { cursor: default; }
+.md li.task input:disabled { opacity: .5; }
+.md li.task input:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
 .conversation { list-style: none; padding: 0; }
 .conversation li { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; margin: 8px 0; }
 .conversation li.maintainer { border-left: 4px solid var(--accent); }

@@ -1,17 +1,18 @@
 // The stand-up board: choose a project, then its tickets, review deck, answers, timesheet and open pull requests.
 import { GitHub } from "./github.js";
 import { settings, saveSnapshot, loadSnapshot, saveTime, loadTime, BlobCache } from "./store.js";
-import { loadBoard, loadArtifacts, loadPulls, act } from "./data.js";
+import { loadBoard, loadArtifacts, loadPulls, act, saveTicks } from "./data.js";
 import { parseRoute, hashOf, projectHash, ticketHash, reviewHash } from "./routes.js";
 import {
   COLUMNS, PRIORITIES, compare, deckCards, columnCards, rightSwipe, spoken, stamp,
   openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last, asks, standing, latest,
-  proposalQuestions, unanswered, pickedOption, dependencies, waitsFor,
+  proposalQuestions, unanswered, pickedOption, dependencies, waitsFor, planTasks, movesFor, moveMeans, moveTo,
 } from "./tickets.js";
 import { timeTree, readWeek, mondayOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
 import { renderMarkdown } from "./md.js";
 
 const UNDO_MS = 5000;
+const TICK_MS = 1500;                   // ticks this close together are saved as one
 const $app = document.getElementById("app");
 const TOKENS = "https://github.com/settings/personal-access-tokens";
 const state = {
@@ -22,6 +23,9 @@ const state = {
   reading: new Map(), drawing: null, drew: 0, due: false, late: false, shown: null, top: "",
   // a proposal's questions: the ones answered on its card that aren't written yet, and the files asked for
   given: new Map(), asked: new Map(),
+  ticks: new Map(),                     // task lists that were on screen, with the ticks that aren't saved yet
+  moving: new Map(),                    // tickets whose move by hand still has its Undo: the status they go to
+  unfolded: { of: "", names: new Set() },          // the files that are open on a ticket's page
 };
 const blobs = new BlobCache();
 
@@ -64,7 +68,7 @@ function patch(el, kids) {
 
 function toast(text, { action, onAction, ms = 4000 } = {}) {
   const box = document.getElementById("toast");
-  box.replaceChildren(h("span", { text }), action ? h("button", { class: "link", onclick: () => { box.hidden = true; onAction(); }, text: action }) : null);
+  box.replaceChildren(h("span", { text }), ...(action ? [h("button", { class: "link", onclick: () => { box.hidden = true; onAction(); }, text: action })] : []));
   box.hidden = false;
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => { box.hidden = true; }, ms);
@@ -211,7 +215,7 @@ function landed(full, { whole = false } = {}) {
 /** Draw again, unless that would wipe words being typed or a card being dragged. */
 function redraw() {
   const r = state.route;
-  const typing = [...$app.querySelectorAll("textarea")].some((t) => t.value.trim() || t === document.activeElement);
+  const typing = [...$app.querySelectorAll("textarea")].some((t) => t.value.trim() || t === document.activeElement) || $app.querySelector(".moving");
   if (typing || state.dragging || r.screen === "settings") { state.late = state.dragging; return refreshNav(); }
   if (r.ticket && state.shown && ticketsOf(r.repo).includes(state.shown)) {      // nothing new in this one, perhaps in those it needs
     const old = $app.querySelector(".needing");
@@ -294,6 +298,7 @@ function route() {
   if (r.stage && !COLUMNS.some(([id]) => id === r.stage)) r.stage = "";
   state.route = r;
   if (state.gh && r.repo) state.gh.queue.first = r.repo;
+  sendTicks((e) => e.t.repo !== r.repo || e.t.name !== r.ticket);
   if (state.pending && (r.screen !== "project" || r.repo !== state.pending.repo)) state.pending.fire();
   if (r.tab !== "review" || r.ticket) state.deck = "";
   if (r.screen === "settings") return was.screen === "settings" && $app.querySelector("#token") ? refreshNav() : renderSettings();
@@ -330,6 +335,9 @@ function startOver() {
   state.time.clear();
   state.given.clear();
   state.asked.clear();
+  for (const e of state.ticks.values()) clearTimeout(e.timer);
+  state.ticks.clear();
+  state.moving.clear();
   blobs.clear();
 }
 
@@ -595,7 +603,7 @@ function notes(parts, failed, bad, key) {
 // ---------------------------------------------------------------- acting
 
 function applyLocal(t, lines, fields, word) {
-  t.entries.push({ at: stamp(), who: "maintainer", where: "board", lines: lines.map((l) => { const i = l.indexOf(": "); return [l.slice(0, i), l.slice(i + 2)]; }) });
+  if (lines.length) t.entries.push({ at: stamp(), who: "maintainer", where: "board", lines: lines.map((l) => { const i = l.indexOf(": "); return [l.slice(0, i), l.slice(i + 2)]; }) });
   const raw = openQuestion(t.entries);
   Object.assign(t, { rawQuestion: raw, ...(({ text, options, pick, multi }) => ({ question: text, options, pick, multi }))(parseQuestion(raw)) });
   t.proposalApproved = proposalApproved(t.entries);
@@ -609,7 +617,15 @@ function applyLocal(t, lines, fields, word) {
 async function perform(t, { lines, fields = null, expect = null, summary }) {
   if (state.offline) { toast("Offline: nothing was changed."); return false; }
   try {
-    const word = await act(state.gh, repoOf(t), t, { lines, fields, expect, summary });
+    let word;
+    try { word = await act(state.gh, repoOf(t), t, { lines, fields, expect, summary }); } catch (e) {
+      if (!e.saved) throw e;
+      word = e.saved;                                      // the status is saved, its line in the conversation isn't
+      const note = lines;
+      const again = async () => { if (await perform(t, { lines: note, summary })) { toast("Note saved."); if (state.shown === t) renderTicket(repoOf(t), t.name); } };
+      setTimeout(() => toast(`${nameOf(fields.status)} is saved, but the note about it isn't: ${e.message}`, { action: "Save the note", onAction: again, ms: 60000 }));
+      lines = [];
+    }
     applyLocal(t, lines, fields, word);
     if (!state.data) return true;                          // the token was forgotten meanwhile
     state.acted.set(id(t), Date.now());
@@ -795,22 +811,115 @@ function swipeable(el, go) {
   el.addEventListener("click", (e) => { if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; } }, true);
 }
 
+// ---------------------------------------------------------------- ticking tasks
+
+/** Nobody but Claude changes a list that is being worked through, and one that is closed stays as it is. */
+const locked = (t) => state.offline || t.archived || t.status === "in-progress" || t.status === "canceled";
+
+/** The task list of a ticket's page: the maintainer's own checks can be ticked, Claude's show where they stand. */
+function taskList(repo, t, text, branch) {
+  const had = state.ticks.get(id(t));
+  const e = had || { want: new Map(), sending: null, at: 0 };
+  // what was just saved here is newer than what GitHub may still answer
+  if (!had || !(e.sending || (e.branch === branch && Date.now() - e.at < 10000))) e.text = text;
+  Object.assign(e, { repo, t, branch, host: h("div") });
+  state.ticks.set(id(t), e);
+  drawTasks(e);
+  return e.host;
+}
+
+/** Where a task's box stands: as tapped, else as it is being saved, else as in the file. */
+const ticked = (e, x) => e.want.get(x.task) ?? (e.sending && e.sending.get(x.task)) ?? x.done;
+
+function drawTasks(e) {
+  const tasks = planTasks(e.text), lock = locked(e.t);
+  e.boxes = new Map(tasks.map((x) => {
+    const box = h("input", { type: "checkbox", disabled: lock || !x.maintainer, onchange: () => tick(e, x, box.checked) });
+    box.checked = ticked(e, x);
+    return [x.line, box];
+  }));
+  e.drawn = tasks;
+  const theirs = tasks.some((x) => x.maintainer);
+  const says = e.t.status === "in-progress" ? "Claude is on it, so nothing can be ticked now." : theirs && !lock ? "You can tick your own checks, the ones marked Maintainer. Claude ticks the others." : "";
+  e.host.replaceChildren(...[
+    e.branch ? h("p", { class: "muted small" }, "From the branch ", h("strong", { text: e.branch }), ", not merged yet.") : null,
+    says ? h("p", { class: "muted small", text: says }) : null, renderMarkdown(e.text, e.boxes)].filter(Boolean));
+}
+
+function tick(e, x, done) {
+  const saved = (e.sending && e.sending.get(x.task)) ?? x.done;
+  if (done === saved) e.want.delete(x.task); else e.want.set(x.task, done);
+  clearTimeout(e.timer);
+  if (e.want.size) e.timer = setTimeout(() => saveTicked(e), TICK_MS);
+}
+
+/** Save what was ticked, one save at a time for a list: what is tapped meanwhile goes in the next one. */
+async function saveTicked(e) {
+  clearTimeout(e.timer);
+  if (e.sending || !e.want.size || !state.gh) return;
+  e.sending = e.want;
+  e.want = new Map();
+  let problem = "";
+  try {
+    const got = await saveTicks(state.gh, e.repo, e.t, e.branch, e.sending);
+    Object.assign(e, { text: got.text, at: Date.now() });
+    const [first] = got.lost;
+    if (first) problem = `The list has changed on GitHub, so ${got.lost.length === 1 ? `\u201c${first.replace(/\*\*|`/g, "").slice(0, 60)}\u201d wasn't` : `${got.lost.length} tasks weren't`} changed.`;
+  } catch (x) { problem = `Not saved: ${x.message}`; }
+  e.sending = null;
+  const now = planTasks(e.text);
+  for (const [task, done] of e.want) if (now.some((x) => x.task === task && x.done === done)) e.want.delete(task);
+  if (now.length === e.drawn.length && now.every((x, i) => x.task === e.drawn[i].task && x.line === e.drawn[i].line)) {
+    now.forEach((x, i) => { e.drawn[i].done = x.done; e.boxes.get(x.line).checked = ticked(e, x); });
+  } else drawTasks(e);
+  if (problem) toast(problem, { ms: 7000 });
+  else if (!state.pending) toast("Saved.", { ms: 1500 });
+  if (e.want.size) saveTicked(e);
+}
+
+/** Don't wait any longer with the ticks of these lists: their page is being left. */
+function sendTicks(which = () => true) { for (const e of state.ticks.values()) if (which(e)) saveTicked(e); }
+
 // ---------------------------------------------------------------- ticket view
 
 function renderTicket(repo, name) {
   const t = ticketsOf(repo.full).find((x) => x.name === name);
   if (!t && state.reading.has(repo.full) && state.reading.get(repo.full).waiting.includes(name)) return render(h("p", { class: "muted center", text: "Reading this ticket\u2026" }));
   if (!t) return render(h("p", { text: "That ticket isn't on the board any more." }), h("a", { href: projectHash(repo.full), text: `Back to ${repo.project}` }));
-  const status = h("span", { class: "chip", text: nameOf(t.status) });
+  const done = () => { if (state.route.repo === repo.full && state.route.ticket === name) renderTicket(repo, name); };
+  const moveBox = h("div");
+  const moving = state.moving.get(id(t));
   const parts = [
-    h("div", { class: "meta" }, h("span", { class: `chip ${t.priority}`, text: t.priority }), status,
+    h("div", { class: "meta" }, h("span", { class: `chip ${t.priority}`, text: t.priority }), statusPicker(repo, t, moveBox, done),
       h("button", { class: "icon", title: "Read aloud", "aria-label": "Read aloud", text: "\ud83d\udd0a", onclick: () => speak(t) })),
+    moveBox,
     h("h1", { text: t.title }),
     t.spokenSummary ? h("p", { class: "summary", text: t.spokenSummary }) : null,
   ];
   if (t.dependsOn.length) parts.push(needsList(repo, t));
-  const done = () => { if (state.route.repo === repo.full && state.route.ticket === name) renderTicket(repo, name); };
 
+  if (moving) parts.push(h("p", { class: "muted", text: `Moves to ${nameOf(moving)} once the time to undo is over.` }));
+  else parts.push(...decisions(t, done));
+
+  const arts = h("div", { class: "artifacts" }, h("p", { class: "muted", text: "Reading the change\u2026" }));
+  if (t.place === "change" || t.place === "archive") {
+    if (state.unfolded.of !== id(t)) state.unfolded = { of: id(t), names: new Set(t.status === "proposal" ? ["proposal.md"] : []) };
+    const open = state.unfolded.names;
+    loadArtifacts(state.gh, repo, t).then(({ files, branch }) => {
+      const names = Object.keys(files);
+      arts.replaceChildren(...(names.length ? names.map((n) => h("details", { open: open.has(n), ontoggle: (e) => { e.target.open ? open.add(n) : open.delete(n); } },
+        h("summary", { text: n.replace(".md", "") }), n === "tasks.md" ? taskList(repo, t, files[n], branch) : renderMarkdown(files[n]))) : [h("p", { class: "muted", text: "No proposal yet." })]));
+    }).catch(() => arts.replaceChildren(h("p", { class: "muted", text: "Couldn't read the change's files." })));
+  } else arts.replaceChildren(h("p", { class: "muted", text: "An idea: no proposal yet." }));
+  parts.push(h("h2", { text: "The change" }), arts);
+  parts.push(h("h2", { text: "Conversation" }), conversation(t));
+  render(h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), ...parts);
+  state.shown = t;
+}
+
+/** What the maintainer can answer, approve or note on a ticket, where it stands now. */
+function decisions(t, done) {
+  const parts = [];
   if (asks(t)) parts.push(questionBox(t, done));
   if (t.status === "feedback" && !t.question) {
     parts.push(decisionBox(t.note ? `Needs your attention: ${t.note}` : "Needs your attention.", [],
@@ -834,19 +943,40 @@ function renderTicket(repo, name) {
   }
   if (t.status === "in-progress") parts.push(h("p", { class: "muted", text: "Claude is on it: its plan is being written, or it is being built. It comes back in Artifacts ready, Feedback or Testing." }));
   if (t.status === "approved" && !t.archived) parts.push(h("p", { class: "muted", text: "Approved. The next Claude session archives it." }));
+  return parts;
+}
 
-  const arts = h("div", { class: "artifacts" }, h("p", { class: "muted", text: "Reading the change\u2026" }));
-  if (t.place === "change" || t.place === "archive") {
-    loadArtifacts(state.gh, repo, t).then((files) => {
-      const names = Object.keys(files);
-      arts.replaceChildren(...(names.length ? names.map((n) => h("details", { open: n === "proposal.md" && t.status === "proposal" },
-        h("summary", { text: n.replace(".md", "") }), renderMarkdown(files[n]))) : [h("p", { class: "muted", text: "No proposal yet." })]));
-    }).catch(() => arts.replaceChildren(h("p", { class: "muted", text: "Couldn't read the change's files." })));
-  } else arts.replaceChildren(h("p", { class: "muted", text: "An idea: no proposal yet." }));
-  parts.push(h("h2", { text: "The change" }), arts);
-  parts.push(h("h2", { text: "Conversation" }), conversation(t));
-  render(h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), ...parts);
-  state.shown = t;
+/** The ticket's status, as a list of the columns it can be moved to. Picking one opens a box in `slot`: what the move
+ *  sets off, room to say why, and nothing written before Move. */
+function statusPicker(repo, t, slot, done) {
+  if (t.archived) return h("span", { class: "chip", text: nameOf(t.status) });
+  const to = state.moving.get(id(t)) || t.status;
+  const options = t.status === "in-progress" ? [["in-progress", nameOf("in-progress")]] : movesFor(t, repo.words);
+  const pick = h("select", { class: "status", "aria-label": "Status", disabled: state.offline || t.status === "in-progress" || state.moving.has(id(t)), onchange: () => open(pick.value) },
+    ...options.map(([v, label]) => h("option", { value: v, text: label, selected: v === to })));
+  const close = () => { pick.value = t.status; slot.replaceChildren(); };
+  const open = (status) => {
+    if (status === t.status) return close();
+    const needed = status === "feedback";
+    const why = h("textarea", { rows: 2, placeholder: needed ? "Why" : "Why (optional)", "aria-label": "Why", oninput: () => { go.disabled = needed && !why.value.trim(); } });
+    const go = h("button", { class: "primary", text: "Move", disabled: needed, onclick: () => move(repo, t, status, why.value, done) });
+    slot.replaceChildren(h("section", { class: "decide moving" }, h("p", {}, h("strong", { text: `Move to ${nameOf(status)}` })), h("p", { class: "small", text: moveMeans(t, status) }),
+      why, h("div", { class: "row" }, go, h("button", { text: "Cancel", onclick: () => { close(); pick.focus(); } }))));
+  };
+  return pick;
+}
+
+/** Move a ticket by hand: it shows at once and is written after the same Undo as a swipe. */
+function move(repo, t, status, why, done) {
+  const from = t.status;
+  state.moving.set(id(t), status);
+  done();
+  later(t.repo, `Moved to ${nameOf(status)}: ${t.title}`, async () => {
+    const ok = await perform(t, { ...moveTo(t, status, why), expect: [from], summary: `moved to ${nameOf(status)}` });
+    state.moving.delete(id(t));
+    done();
+    return ok;
+  }, () => { state.moving.delete(id(t)); done(); });
 }
 
 /** Every ticket this one depends on, where each stands, and a way to it. */
@@ -913,7 +1043,8 @@ function conversation(t) {
 // ---------------------------------------------------------------- start
 
 window.addEventListener("hashchange", route);
-window.addEventListener("pagehide", () => { if (state.pending) state.pending.fire(); blobs.save(); });
+window.addEventListener("pagehide", () => { if (state.pending) state.pending.fire(); sendTicks(); blobs.save(); });
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") sendTicks(); });
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 const snap = loadSnapshot();
 if (settings.token) state.gh = new GitHub(settings.token, { blobCache: blobs });

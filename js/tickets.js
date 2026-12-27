@@ -3,7 +3,7 @@
 import { LIST } from "./statuses.js";
 
 export const PRIORITIES = ["high", "medium", "low"];
-export const FIELDS = ["title", "status", "priority", "order", "depends_on", "spoken_summary", "created", "updated"];
+export const FIELDS = ["title", "status", "priority", "order", "branch", "depends_on", "spoken_summary", "created", "updated"];
 export const KINDS = ["Q", "Question", "Answer", "Request", "Note", "Result", "Try"];
 const KIND_RE = new RegExp(`^(?:- )?(${KINDS.join("|")}): (.*)$`);
 const ENTRY_RE = /^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \u00b7 (\w+) \u00b7 (\w+)\s*$/;
@@ -105,10 +105,20 @@ const words = (raw) => parseQuestion(raw).text.replace(/[^\p{L}\p{N}]+/gu, " ").
 /** A `Q: ... A: ...` line asks the same as the question: the same words, whatever the options and marks. */
 const repeats = (question, pair) => Boolean(question) && words(question) === words(pair.split(" A: ")[0]);
 
+const MOVED_RE = /^(?:Parked\. )?Moved from .+ to .+/;
+
+/** The conversation from the maintainer's last move by hand on: an older OK, go or answer doesn't count any more. As
+ *  tickets.py's since_move. */
+function sinceMove(entries) {
+  let from = [0, 0];
+  entries.forEach(({ who, lines }, i) => lines.forEach(([kind, text], j) => { if (kind === "Note" && who !== "claude" && MOVED_RE.test(text)) from = [i, j]; }));
+  return entries.slice(from[0]).map((e, i) => (i ? e : { ...e, lines: e.lines.slice(from[1]) }));
+}
+
 /** The maintainer's answer came last, after the question or the note with the reason. */
 function answered(entries) {
   let said = "", q = "";
-  for (let [kind, text] of flat(entries)) {
+  for (let [kind, text] of flat(sinceMove(entries))) {
     if (kind === "Q" && repeats(q, text)) kind = "Answer";
     if (["Question", "Answer", "Note"].includes(kind)) said = kind;
     if (kind === "Question" || kind === "Answer") q = kind === "Question" ? text : "";
@@ -158,13 +168,13 @@ export function parseQuestion(raw) {
 }
 
 export function proposalApproved(entries) {
-  return flat(entries).some(([k, x]) => k === "Answer" && x.trim().replace(/\.$/, "").toLowerCase() === "proposal approved");
+  return flat(sinceMove(entries)).some(([k, x]) => k === "Answer" && x.trim().replace(/\.$/, "").toLowerCase() === "proposal approved");
 }
 
 /** The maintainer's go on a planned ticket, good until anything else is said about it. It starts nothing. */
 export function goGiven(entries) {
   let go = false;
-  for (const [k, x] of flat(entries)) {
+  for (const [k, x] of flat(sinceMove(entries))) {
     if (k === "Answer" && x.trim().replace(/\.$/, "").toLowerCase() === "go") go = true;
     else if (["Question", "Note", "Result"].includes(k)) go = false;
   }
@@ -266,6 +276,42 @@ export function waitsFor(t, tickets, partly = false) {
   return said.join(on.length > 2 ? ", " : " and ") + (on.length > 2 ? ` and ${on.length - 2} more` : "");
 }
 
+const TASK_RE = /^\s*[-*] \[([ xX])\] (.*?)\s*$/;
+const THEIRS_RE = /^(?:\d+(?:\.\d+)*[a-z]?\.? )?\*\*Maintainer(?::\*\*|\*\*:?)/i;
+
+/** Every task of a tasks.md, in order: [{task, done, maintainer, line}]. As tickets.py's plan_tasks. */
+export function planTasks(text) {
+  const out = [];
+  let fence = false, last = null;
+  (text || "").replace(/^\ufeff/, "").split("\n").forEach((ln, n) => {
+    if (ln.trimStart().startsWith("```")) { fence = !fence; last = null; return; }
+    const m = fence ? null : ln.match(TASK_RE);
+    if (m) {
+      last = { task: m[2], done: m[1] !== " ", maintainer: THEIRS_RE.test(m[2]), line: n };
+      out.push(last);
+    } else if (last && /^\s+\S/.test(ln)) last.task += ` ${ln.trim()}`;
+    else last = null;
+  });
+  return out;
+}
+
+/** tasks.md with the boxes of `ticks` (task text -> done) changed, and nothing else in it: {text, set, lost}. `lost`
+ *  are the tasks that aren't there exactly once: they are left alone. */
+export function setTicks(text, ticks) {
+  const lines = (text || "").split("\n");
+  const all = planTasks(text);
+  const set = [], lost = [];
+  for (const [task, done] of ticks) {
+    const same = all.filter((x) => x.task === task);
+    if (same.length !== 1) { lost.push(task); continue; }
+    if (same[0].done === done) continue;
+    const { line } = same[0];
+    lines[line] = lines[line].replace(/\[[ xX]\]/, done ? "[x]" : "[ ]");
+    set.push(task);
+  }
+  return { text: lines.join("\n"), set, lost };
+}
+
 /** A ticket summary for the views, from its two files. */
 export function summarize({ repo, name, place, ticketText, conversationText, archived = false, planWritten = false }) {
   const t = parseTicket(ticketText);
@@ -279,6 +325,7 @@ export function summarize({ repo, name, place, ticketText, conversationText, arc
     priority: String(t.head.priority || "medium"),
     order: t.head.order ?? "",
     dependsOn: dependsOn(t.head),
+    branch: String(t.head.branch || ""),
     spokenSummary: t.head.spoken_summary || "",
     updated: t.head.updated || "",
     entries,
@@ -365,6 +412,39 @@ export function latest(t) {
   const text = e.lines.filter(([kind, x]) => !shown(kind, x))
     .map(([kind, x]) => (kind === "Q" ? x.replace(/ A: /, " ") : kind === "Question" ? parseQuestion(x).text : x)).join(" ");
   return text ? { who: e.who, at: e.at, text } : null;
+}
+
+// ---------------------------------------------------------------- moving a ticket by hand
+
+const IDEA_STATUSES = ["triage", "feedback", "canceled"];
+
+/** The columns a ticket can be moved to from its page, the one it is in among them: [[id, name]]. `words`: those the
+ *  project's own kit knows. */
+export function movesFor(t, words) {
+  return COLUMNS.filter(([id]) => id === t.status || (wordFor(id, words)
+    && (id !== "artifacts-ready" || t.planWritten) && (t.place !== "idea" || IDEA_STATUSES.includes(id))));
+}
+
+/** What a move sets off, in a line. */
+export function moveMeans(t, to) {
+  return {
+    triage: "It is put aside, and no stand-up brings it up until you say something about it.",
+    proposal: "It waits for your OK again.",
+    "artifacts-ready": "It can be offered as one to build. Nothing starts without your go.",
+    feedback: "The next stand-up asks about it first, so say why.",
+    testing: "It waits for your test, and tickets that wait for it can go on.",
+    approved: t.status === "proposal" ? "This closes the ticket. To let Claude write its plan, use Approve proposal."
+      : "The next Claude session archives it, or asks you first when tasks are still open.",
+    canceled: "It is closed without being built. The next Claude session archives it; until then you can move it back.",
+  }[to];
+}
+
+/** The lines and fields that move it, as `tickets move` writes them. */
+export function moveTo(t, to, why = "") {
+  why = why.split(/\s+/).join(" ").trim();
+  const usual = to === "approved" && t.status === "testing";       // what the Approve button does
+  const note = [usual ? "" : `${to === "triage" ? "Parked. " : ""}Moved from ${nameOf(t.status)} to ${nameOf(to)}.`, why].filter(Boolean).join(" ");
+  return { lines: [note && `Note: ${note}`, to === "approved" && "Answer: Approved"].filter(Boolean), fields: { status: to } };
 }
 
 /** What a right swipe does to a card: {fields?, lines?, label} or null (open the ticket instead). `left` is how many

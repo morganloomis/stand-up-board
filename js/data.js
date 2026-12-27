@@ -1,5 +1,5 @@
 // Reading every installed repo's tickets, and writing the board's answers and approvals back.
-import { summarize, appendEntry, setFields, parseTicket, idOf, nameOf, wordFor } from "./tickets.js";
+import { summarize, appendEntry, setFields, setTicks, parseTicket, idOf, nameOf, wordFor } from "./tickets.js";
 
 const MARKER = ".stand-up.yaml";
 const LIVE = /^openspec\/(changes|ideas)\/([a-z0-9][a-z0-9-]*)\/(ticket|conversation)\.md$/;
@@ -155,28 +155,58 @@ export async function loadPulls(gh, repo) {
   }));
 }
 
-/** The change's own files (proposal, design, tasks) for the ticket view. */
+/** The branch that a ticket names, when it has work that isn't on the main one; "" once it is merged or gone. */
+async function openBranch(gh, repo, ticket) {
+  if (!ticket.branch || ticket.branch === repo.branch || ticket.archived) return "";
+  if (!await gh.ahead(repo.owner, repo.name, repo.branch, ticket.branch)) return "";
+  // a squashed one still looks open. A token that may not read pull requests can't tell, so then it counts as open
+  const squashed = await gh.squashed(repo.owner, repo.name, ticket.branch).catch((e) => { if (e.status === 401) throw e; return false; });
+  return squashed ? "" : ticket.branch;
+}
+
+/** The change's own files for the ticket view, {files: {name: text}, branch}. The task list comes from the ticket's
+ *  branch while that is open and has it, and `branch` says so; otherwise "". */
 export async function loadArtifacts(gh, repo, ticket) {
-  const out = {};
-  for (const name of ARTIFACTS) {
-    const f = await gh.file(repo.owner, repo.name, `${ticket.folder}/${name}`, repo.branch);
-    if (f) out[name] = f.text;
-  }
-  return out;
+  const get = (name, branch) => gh.file(repo.owner, repo.name, `${ticket.folder}/${name}`, branch);
+  const [open, ...mine] = await Promise.all([openBranch(gh, repo, ticket), ...ARTIFACTS.map((name) => get(name, repo.branch))]);
+  const files = {};
+  ARTIFACTS.forEach((name, i) => { if (mine[i]) files[name] = mine[i].text; });
+  const there = open ? await get("tasks.md", open) : null;
+  if (there) files["tasks.md"] = there.text;
+  return { files, branch: there ? open : "" };
+}
+
+/** Save the maintainer's ticks, a Map of task text -> done, in one commit on `branch`. The file is read again first, and
+ *  a task that isn't there exactly once any more is left alone. Returns the list as it is now, and those: {text, lost}. */
+export async function saveTicks(gh, repo, ticket, branch, ticks) {
+  let got = null;
+  const message = () => {
+    const of = (done) => got.set.filter((task) => ticks.get(task) === done);
+    const count = (n, verb) => (n ? `${verb} ${n} task${n === 1 ? "" : "s"}` : "");
+    const what = [count(of(true).length, "ticked"), count(of(false).length, "unticked")].filter(Boolean).join(", ");
+    const list = got.set.map((task) => `- [${ticks.get(task) ? "x" : " "}] ${task.length > 200 ? `${task.slice(0, 200)}\u2026` : task}`);
+    return `${ticket.name}: ${what} (board)\n\n${list.join("\n")}`;
+  };
+  await gh.update(repo.owner, repo.name, `${ticket.folder}/tasks.md`, branch || repo.branch, (text) => {
+    if (text == null) throw new Error("the task list is gone");
+    got = setTicks(text, ticks);
+    return got.text;
+  }, message);
+  return got;
 }
 
 /**
  * Write one board action: conversation lines from the maintainer, and optionally ticket fields.
  * `expect` lists the statuses the ticket must still be in; otherwise nothing is written. A status is
  * written in the project's own word, and left alone where its kit has none for it. Returns the word the
- * ticket has now.
+ * ticket has now. When the fields were saved and the lines weren't, the error has that word as `saved`.
  */
 export async function act(gh, repo, ticket, { lines = [], fields = null, expect = null, summary }) {
   const base = ticket.folder;
   const msg = `${ticket.name}: ${summary} (board)`;
   let word = ticket.word;
   const check = (now) => {              // the same word as when it was read is fine: an answer since may mean more than it says
-    if (expect && now !== ticket.word && !expect.includes(idOf(now))) throw new Error(`it is in ${nameOf(idOf(now))} now, so nothing was changed`);
+    if (expect && now !== ticket.word && !expect.includes(idOf(now))) throw new Error(`it is ${idOf(now) === "in-progress" ? "in progress" : `in ${nameOf(idOf(now))}`} now, so nothing was changed`);
   };
   if (fields && fields.status) {
     const to = wordFor(fields.status, repo.words);
@@ -196,8 +226,13 @@ export async function act(gh, repo, ticket, { lines = [], fields = null, expect 
     check(parseTicket(cur.text).head.status);
   }
   if (lines.length) {
-    await gh.update(repo.owner, repo.name, `${base}/conversation.md`, repo.branch,
-      (text) => appendEntry(text, lines, { who: "maintainer", where: "board" }), msg);
+    try {
+      await gh.update(repo.owner, repo.name, `${base}/conversation.md`, repo.branch,
+        (text) => appendEntry(text, lines, { who: "maintainer", where: "board" }), msg);
+    } catch (e) {
+      if (fields) e.saved = word;                    // half of it is in: the status without its line in the conversation
+      throw e;
+    }
   }
   return word;
 }

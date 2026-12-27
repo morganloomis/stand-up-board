@@ -122,7 +122,22 @@ export class GitHub {
   async file(owner, repo, path, branch) {
     const f = await this.request(`/repos/${owner}/${repo}/contents/${encodePath(path)}?ref=${encodeURIComponent(branch)}`, { allow404: true });
     if (!f) return null;
-    return { text: b64decode(f.content), sha: f.sha };
+    return { text: b64decode(f.content), sha: f.sha, bom: atob(f.content.slice(0, 4)) === "\u00ef\u00bb\u00bf" };
+  }
+
+  /** How many commits a branch has that `base` doesn't, or null when it is gone. Its second page leaves out the files. */
+  async ahead(owner, repo, base, branch) {
+    const c = await this.request(`/repos/${owner}/${repo}/compare/${encodePath(base)}...${encodePath(branch)}?per_page=1&page=2`, { allow404: true });
+    return c ? c.ahead_by : null;
+  }
+
+  /** Was the branch, as it stands now, the head of a merged pull request (squashed, then)? */
+  async squashed(owner, repo, branch) {
+    const pulls = await this.request(`/repos/${owner}/${repo}/pulls?state=closed&head=${encodeURIComponent(`${owner}:${branch}`)}&per_page=20`);
+    const merged = pulls.filter((p) => p.merged_at);
+    if (!merged.length) return false;
+    const ref = await this.request(`/repos/${owner}/${repo}/git/ref/heads/${encodePath(branch)}`, { allow404: true });
+    return Boolean(ref) && merged.some((p) => p.head.sha === ref.object.sha);
   }
 
   async put(owner, repo, path, branch, text, sha, message) {
@@ -130,13 +145,13 @@ export class GitHub {
       method: "PUT",
       body: { message, content: b64encode(text), branch, ...(sha ? { sha } : {}) },
     });
-    this.blobs.set(r.content.sha, text);
+    this.blobs.set(r.content.sha, text.replace(/^\ufeff/, ""));
     return r.content.sha;
   }
 
   /**
    * Change one file: read it, apply change(text) -> text, write it with the SHA just read.
-   * If someone wrote first (409), read again and retry once; then give up.
+   * `message` may be a function, for one that depends on what was changed. If someone wrote first (409), read again and retry once; then give up.
    */
   async update(owner, repo, path, branch, change, message) {
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -144,7 +159,7 @@ export class GitHub {
       const next = change(cur ? cur.text : null);
       if (cur && next === cur.text) return cur.sha;
       try {
-        return await this.put(owner, repo, path, branch, next, cur && cur.sha, message);
+        return await this.put(owner, repo, path, branch, (cur && cur.bom ? "\ufeff" : "") + next, cur && cur.sha, typeof message === "function" ? message() : message);
       } catch (e) {
         if (attempt === 0 && (e.status === 409 || e.status === 422)) continue;
         throw e;

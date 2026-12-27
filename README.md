@@ -11,6 +11,11 @@ test. It lets you:
 - see what a ticket waits for: its card names the tickets it needs first, and its page lists them all with where each stands.
   It stops waiting once the other one is in Testing;
 - read a ticket's conversation from top to bottom, the oldest entry first;
+- tick your own checks, the tasks marked **Maintainer:**, in a ticket's task list. A few ticks close together are saved as one
+  commit. Claude's tasks are grayed out, and so is the whole list while Claude is on the ticket. When the work is on a
+  branch that isn't merged yet, the list and your ticks are that branch's, and the page says so;
+- move a ticket to another column from the status at the top of its page, with a line to say why and a few seconds to undo.
+  From then on it stays there: an OK you gave before doesn't move it on;
 - answer Claude's questions with a tap (buttons, or checkboxes when several answers fit), or in your own words;
 - approve a proposal, so Claude can write the design, specs and tasks;
 - approve a ticket you've tested, or send notes back;
