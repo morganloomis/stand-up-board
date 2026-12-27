@@ -88,14 +88,62 @@ export function flat(entries) {
   return entries.flatMap((e) => e.lines);
 }
 
-/** The last question with no answer or note after it. */
+/** The last question still open. What closes it: an answer, whoever logged it; a Q and A that repeats it; or a note
+ *  by the maintainer. Claude's own note doesn't. tickets.py has the same rule. */
 export function openQuestion(entries) {
   let q = "";
-  for (const [kind, text] of flat(entries)) {
-    if (kind === "Question") q = text;
-    else if (kind === "Answer" || kind === "Note") q = "";
+  for (const { who, lines } of entries) {
+    for (const [kind, text] of lines) {
+      if (kind === "Question") q = text;
+      else if (kind === "Answer" || (kind === "Note" && who !== "claude") || (kind === "Q" && repeats(q, text))) q = "";
+    }
   }
   return q;
+}
+
+const words = (raw) => parseQuestion(raw).text.replace(/[^\p{L}\p{N}]+/gu, " ").trim().toLowerCase();
+/** A `Q: ... A: ...` line asks the same as the question: the same words, whatever the options and marks. */
+const repeats = (question, pair) => Boolean(question) && words(question) === words(pair.split(" A: ")[0]);
+
+/** The maintainer's answer came last, after the question or the note with the reason. */
+function answered(entries) {
+  let said = "", q = "";
+  for (let [kind, text] of flat(entries)) {
+    if (kind === "Q" && repeats(q, text)) kind = "Answer";
+    if (["Question", "Answer", "Note"].includes(kind)) said = kind;
+    if (kind === "Question" || kind === "Answer") q = kind === "Question" ? text : "";
+  }
+  return said === "Answer";
+}
+
+/**
+ * A proposal's open questions, from its `## Open questions`: one to a number, as written. "None" is none, and an item
+ * that says it was answered is left out. A line that isn't in a numbered item belongs to the one before it.
+ */
+export function proposalQuestions(text) {
+  const part = `${(text || "").replace(/\r\n/g, "\n")}\n## `.match(/^## Open questions[^\n]*\n([\s\S]*?)^## /im);
+  if (!part) return [];
+  const items = [];
+  for (const line of part[1].split("\n").map((l) => l.trim()).filter(Boolean)) {
+    const m = line.match(/^(?:\d+[.)]|[-*])\s+(.*)$/);
+    if (m || !items.length) items.push(m ? m[1] : line);
+    else items[items.length - 1] += ` ${line}`;
+  }
+  return items.map((x) => x.replace(/\*\*|`/g, "")).filter((x) => !/^\W*none\b/i.test(x) && !/\?\s*answered\b/i.test(x));
+}
+
+/** Those of a proposal's questions that no `Q:` and `A:` in the conversation has answered yet. */
+export function unanswered(questions, entries) {
+  const pairs = flat(entries).filter(([k]) => k === "Q").map(([, x]) => x);
+  return questions.filter((q) => !pairs.some((p) => repeats(q, p)));
+}
+
+/** The option that is Claude's pick, also where the pick is the option cut short or with more words; "" when none is. */
+export function pickedOption({ options, pick }) {
+  if (!pick) return "";
+  const p = pick.toLowerCase();
+  const near = options.filter((o) => o.toLowerCase().startsWith(p) || p.startsWith(o.toLowerCase()));
+  return options.includes(pick) ? pick : near.length === 1 ? near[0] : "";
 }
 
 export function parseQuestion(raw) {
@@ -189,8 +237,7 @@ export function statusOf({ word, place, entries, planWritten }) {
   const id = idOf(word);
   const ok = proposalApproved(entries);
   if (id === "proposal" && ok) return "in-progress";
-  const said = flat(entries).filter(([k]) => ["Question", "Answer", "Note"].includes(k)).at(-1);
-  if (id === "feedback" && said && said[0] === "Answer") {
+  if (id === "feedback" && answered(entries)) {
     return place === "idea" ? "triage" : planWritten ? "artifacts-ready" : ok ? "in-progress" : "proposal";
   }
   return id;
@@ -198,6 +245,26 @@ export function statusOf({ word, place, entries, planWritten }) {
 
 /** Signed off or canceled: nothing waits for it any more. */
 export const closed = (t) => t.archived || t.status === "approved" || t.status === "canceled";
+
+/** Every ticket that this one names in depends_on: [{name, ticket, why}]. `why` it still waits: "waiting", "canceled" (until
+ *  the maintainer says what to do), "missing", or "" once the other is in testing or approved. As tickets.py's `unmet`. */
+export function dependencies(t, tickets) {
+  return t.dependsOn.map((name) => {
+    const same = tickets.filter((x) => x.name === name);
+    const ticket = same.find((x) => !x.archived) || same[0] || null;
+    const why = !ticket ? "missing" : ticket.status === "canceled" ? "canceled" : ["testing", "approved"].includes(ticket.status) ? "" : "waiting";
+    return { name, ticket, why };
+  });
+}
+
+/** What a card says a ticket waits for: two at most, by title, the canceled ones first. `partly`: some tickets aren't read yet. */
+export function waitsFor(t, tickets, partly = false) {
+  if (closed(t)) return "";
+  const on = dependencies(t, tickets).filter((d) => d.why && !(partly && d.why === "missing"));
+  on.sort((a, b) => (b.why === "canceled") - (a.why === "canceled"));
+  const said = on.slice(0, 2).map((d) => (d.ticket ? d.ticket.title : d.name) + (d.why === "canceled" ? " (canceled)" : d.why === "missing" ? " (not found)" : ""));
+  return said.join(on.length > 2 ? ", " : " and ") + (on.length > 2 ? ` and ${on.length - 2} more` : "");
+}
 
 /** A ticket summary for the views, from its two files. */
 export function summarize({ repo, name, place, ticketText, conversationText, archived = false, planWritten = false }) {
@@ -248,37 +315,70 @@ export function compare(a, b) {
 
 // ---------------------------------------------------------------- the review deck
 
-/** Cards that need the maintainer, in the order they are shown. */
+/** The columns that wait on the maintainer, in the order Review shows them: a question holds up a build. */
+export const WAITS = ["feedback", "proposal", "testing"];
+/** A trial (27 Dec 2026): a right swipe on a proposal takes Claude's picks for the questions that aren't answered yet.
+ *  false: with questions left, it opens the ticket instead. */
+export const APPROVES_WITH_PICKS = true;
+
+/** The maintainer is asked this ticket's question. In any other column it is an old one that was never closed. */
+export const asks = (t) => Boolean(t.question) && (t.status === "feedback" || t.status === "proposal");
+
+/** Every ticket that waits on the maintainer, column by column. */
 export function deckCards(tickets, hidden = new Set()) {
-  return cards(tickets, hidden, needed);
+  return cards(tickets.filter((t) => WAITS.includes(t.status)), hidden)
+    .sort((a, b) => WAITS.indexOf(a.ticket.status) - WAITS.indexOf(b.ticket.status));
 }
 
-/** One column's cards, whether or not they need the maintainer, in the order of the column. */
+/** One column's cards, in the order of the column. */
 export function columnCards(tickets, status, hidden = new Set()) {
-  return cards(tickets.filter((t) => t.status === status), hidden, (t) => needed(t) || (t.status === "artifacts-ready" && !t.go ? "go" : "look"), false);
+  return cards(tickets.filter((t) => t.status === status), hidden);
 }
 
-function needed(t) {
-  return closed(t) ? null
-    : t.status === "proposal" ? "proposal"
-      : t.question ? "question"
-        : t.status === "testing" ? "testing"
-          : t.status === "feedback" ? "attention" : null;
+/** What a card is for: the ticket's status decides, and nothing else. */
+function kindOf(t) {
+  if (closed(t)) return "look";
+  if (t.status === "feedback") return t.question ? "question" : "attention";
+  if (t.status === "artifacts-ready") return t.go ? "look" : "go";
+  return WAITS.includes(t.status) ? t.status : "look";
 }
 
-function cards(tickets, hidden, kind, ranked = true) {
-  const rank = { question: 0, attention: 0, proposal: 1, testing: 2 };
-  return tickets
-    .map((t) => ({ ticket: t, kind: kind(t), key: `${t.repo}/${t.name}` }))
-    .filter((c) => c.kind && !hidden.has(c.key))
-    .sort((a, b) => (ranked ? rank[a.kind] - rank[b.kind] : 0) || compare(a.ticket, b.ticket));
+function cards(tickets, hidden) {
+  return tickets.map((t) => ({ ticket: t, kind: kindOf(t), key: `${t.repo}/${t.name}` }))
+    .filter((c) => !hidden.has(c.key)).sort((a, b) => compare(a.ticket, b.ticket));
 }
 
-/** What a right swipe does to a card: {fields?, lines?, label} or null (open the ticket instead). */
-export function rightSwipe(card) {
+/** The first words on a card: the ticket's column, and what it waits for there. */
+export function standing(t) {
+  const more = { feedback: "waits for your answer", proposal: "waits for your OK", testing: "waits for your test",
+    "artifacts-ready": t.go ? "you gave your go" : "a go to build" }[t.status];
+  return more ? `${nameOf(t.status)}: ${more}` : nameOf(t.status);
+}
+
+/** The last entry of the conversation, without what the card shows already: {who, at, text}, or null. */
+export function latest(t) {
+  const e = t.entries.at(-1);
+  if (!e) return null;
+  const shown = (kind, text) => (kind === "Question" && asks(t) && text === t.rawQuestion)
+    || (kind === "Try" && t.status === "testing" && text === t.try)
+    || (kind === "Note" && t.status === "feedback" && !t.question && text === t.note);
+  const text = e.lines.filter(([kind, x]) => !shown(kind, x))
+    .map(([kind, x]) => (kind === "Q" ? x.replace(/ A: /, " ") : kind === "Question" ? parseQuestion(x).text : x)).join(" ");
+  return text ? { who: e.who, at: e.at, text } : null;
+}
+
+/** What a right swipe does to a card: {fields?, lines?, label} or null (open the ticket instead). `left` is how many
+ *  of a proposal's questions aren't answered yet. */
+export function rightSwipe(card, { left = 0, withPicks = APPROVES_WITH_PICKS } = {}) {
   const t = card.ticket;
-  if (card.kind === "proposal") return { fields: { status: "in-progress" }, lines: ["Answer: Proposal approved"], label: "Proposal approved" };
-  if (card.kind === "question") return t.pick ? { lines: [`Answer: ${t.pick}`], label: `Answered: ${t.pick}` } : null;
+  if (card.kind === "proposal") {
+    return left && !withPicks ? null
+      : { fields: { status: "in-progress" }, lines: ["Answer: Proposal approved"], label: left ? "Proposal approved with the picks" : "Proposal approved" };
+  }
+  if (card.kind === "question") {
+    const pick = pickedOption(t);
+    return pick ? { lines: [`Answer: ${pick}`], label: `Answered: ${pick}` } : null;
+  }
   if (card.kind === "testing") return { fields: { status: "approved" }, lines: ["Answer: Approved"], label: "Approved" };
   if (card.kind === "go") return { lines: ["Answer: Go"], label: "Go" };
   return null;
@@ -288,7 +388,7 @@ export function rightSwipe(card) {
 export function spoken(t) {
   const parts = [t.title.replace(/\.$/, "") + "."];
   if (t.spokenSummary) parts.push(t.spokenSummary);
-  if (t.question) {
+  if (asks(t)) {
     parts.push(t.question);
     if (t.options.length) {
       const o = t.options;

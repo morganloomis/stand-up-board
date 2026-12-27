@@ -5,9 +5,10 @@ import { loadBoard, loadArtifacts, loadPulls, act } from "./data.js";
 import { parseRoute, hashOf, projectHash, ticketHash, reviewHash } from "./routes.js";
 import {
   COLUMNS, PRIORITIES, compare, deckCards, columnCards, rightSwipe, spoken, stamp,
-  openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last,
+  openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last, asks, standing, latest,
+  proposalQuestions, unanswered, pickedOption, dependencies, waitsFor,
 } from "./tickets.js";
-import { timeTree, readWeek, mondayOf, addDays, dayKey, byDay, total, spell, KINDS } from "./time.js";
+import { timeTree, readWeek, mondayOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
 import { renderMarkdown } from "./md.js";
 
 const UNDO_MS = 5000;
@@ -18,7 +19,9 @@ const state = {
   route: { screen: "projects" }, deck: "", dragging: false, pulls: new Map(), acted: new Map(), problem: "",
   time: new Map(), monday: null, opened: new Set(),
   // while GitHub is read: per project {done, files (null until its list is in), waiting}; and what to draw, and when
-  reading: new Map(), drawing: null, drew: 0, due: false, late: false, shown: null, order: [],
+  reading: new Map(), drawing: null, drew: 0, due: false, late: false, shown: null, top: "",
+  // a proposal's questions: the ones answered on its card that aren't written yet, and the files asked for
+  given: new Map(), asked: new Map(),
 };
 const blobs = new BlobCache();
 
@@ -94,7 +97,7 @@ function rankFrom(last) {
   return (full, f) => {
     if (state.route.repo === full && state.route.ticket === f.name) return 0;
     const status = was.get(`${full}/${f.folder}`);
-    return !status || ["feedback", "proposal", "testing"].includes(status) ? 1 : 2;
+    return status === "feedback" ? 1 : !status || status === "proposal" ? 2 : status === "testing" ? 3 : 4;
   };
 }
 
@@ -210,7 +213,11 @@ function redraw() {
   const r = state.route;
   const typing = [...$app.querySelectorAll("textarea")].some((t) => t.value.trim() || t === document.activeElement);
   if (typing || state.dragging || r.screen === "settings") { state.late = state.dragging; return refreshNav(); }
-  if (r.ticket && state.shown && ticketsOf(r.repo).includes(state.shown)) return refreshNav();      // nothing new in this one
+  if (r.ticket && state.shown && ticketsOf(r.repo).includes(state.shown)) {      // nothing new in this one, perhaps in those it needs
+    const old = $app.querySelector(".needing");
+    if (old) old.replaceWith(needsList(repoNamed(r.repo), state.shown));
+    return refreshNav();
+  }
   if (r.tab === "review" && !r.ticket && state.shown && repoNamed(r.repo)) return renderDeck(repoNamed(r.repo), r.stage, { live: true });
   route();
 }
@@ -321,6 +328,8 @@ function startOver() {
   state.reading.clear();
   state.pulls.clear();
   state.time.clear();
+  state.given.clear();
+  state.asked.clear();
   blobs.clear();
 }
 
@@ -382,11 +391,13 @@ function tokenLine() {
 
 function card(t, { compact = false } = {}) {
   const chips = [h("span", { class: `chip ${t.priority}`, text: t.priority })];
-  if (t.question) chips.push(h("span", { class: "chip ask", text: "question" }));
+  if (asks(t)) chips.push(h("span", { class: "chip ask", text: "question" }));
   if (t.status === "artifacts-ready" && t.go) chips.push(h("span", { class: "chip low", text: "your go" }));
+  const waits = waitsFor(t, ticketsOf(t.repo), state.reading.has(t.repo));
   return h("a", { class: "card", href: ticketHash(t.repo, t.name) },
     h("div", { class: "meta" }, ...chips),
     h("div", { class: "title", text: t.title }),
+    waits ? h("div", { class: "waits muted small", text: `Waits for: ${waits}` }) : null,
     !compact && t.spokenSummary ? h("div", { class: "summary", text: t.spokenSummary }) : null);
 }
 
@@ -519,10 +530,10 @@ function timesheet(repos, whole) {
       h("button", { class: "icon", "aria-label": "Later week", text: "\u203a", disabled: isNow, onclick: () => move(7) })),
     rows.length ? h("p", { class: "totals" }, ...totals(rows)) : null,
     rows.length ? h("div", { class: whole ? "sheet whole" : "sheet" },
-      h("div", { class: "cells head muted small", "aria-hidden": "true" }, ...["Work", "Start", "End", "Total"].map((t) => h("span", { text: t })), whole ? h("span", { text: "Repo" }) : null),
+      h("div", { class: "sums3 head muted small", "aria-hidden": "true" }, ...[whole ? "Project" : "Day", "Conversation", "Machine"].map((t) => h("span", { text: t }))),
       ...byDay(rows).map((d) => h("section", { class: "day" },
-        h("h2", {}, h("span", { text: dayName(d.date) }), h("span", { class: "small sums" }, ...totals(d.rows, true))),
-        ...d.rows.map((r) => timeRow(r, whole)))))
+        whole ? h("h2", {}, h("span", { text: dayName(d.date) }), h("span", { class: "small sums" }, ...totals(d.rows, true))) : null,
+        ...byProject(d.rows).map((p) => timeLine(p, d, whole ? p.repo.project : dayName(d.date))))))
       : h("p", { class: "muted center", text: reading.length ? "Reading the time log\u2026" : failed.length ? "The time log couldn't be read." : `No time logged ${isNow ? "yet this week" : "in this week"}.` }),
     rows.length && reading.length ? h("p", { class: "muted small", text: "Still reading\u2026" }) : null,
     ...notes(parts, failed, bad, key),
@@ -534,7 +545,18 @@ function totals(rows, some = false) {
   return KINDS.filter((k) => !some || total(rows, k)).map((k) => h("span", { class: `sum ${k}` }, k === "machine" ? "Machine " : "Conversation ", h("strong", { text: spell(total(rows, k)) })));
 }
 
-function timeRow(r, whole) {
+/** A project's day on one line, its two totals side by side. A tap opens the single starts and ends. */
+function timeLine(p, d, name) {
+  const id = `${d.key} ${p.repo.full}`;
+  const sum = (kind) => h("span", { class: "sum", "aria-label": `${kind === "machine" ? "Machine" : "Conversation"}: ${p[kind] ? spell(p[kind]) : "none"}`, text: p[kind] ? spell(p[kind]) : "\u2013" });
+  const box = h("details", { class: "line", open: state.opened.has(id) },
+    h("summary", { class: "sums3" }, h("span", { class: "name", text: name }), sum("conversation"), sum("machine")),
+    h("div", { class: "rows" }, ...p.rows.map(timeRow)));
+  box.addEventListener("toggle", () => { box.open ? state.opened.add(id) : state.opened.delete(id); });
+  return box;
+}
+
+function timeRow(r) {
   const id = `${r.repo.full}/${r.id}`;
   const where = { pc: "Claude Code on the PC", cloud: "Claude Code in the cloud", app: "The Claude app", hand: "Added by hand" }[r.source];
   const tickets = r.ticket.split(";").filter(Boolean);
@@ -543,8 +565,7 @@ function timeRow(r, whole) {
     h("summary", { class: "cells" },
       h("span", { class: `kind ${r.kind}`, text: r.kind === "machine" ? "Machine" : "Conversation" }),
       h("span", { text: clock(r.start) }), h("span", { text: clock(r.end) }),
-      h("span", { class: "sum" }, h("strong", { text: spell(r.minutes) }), r.shared ? h("span", { class: "share", title: "Part of the time", "aria-label": ", part of the time", text: "*" }) : null),
-      whole ? h("span", { class: "in muted", text: r.repo.project }) : null),
+      h("span", { class: "sum" }, h("strong", { text: spell(r.minutes) }), r.shared ? h("span", { class: "share", title: "Part of the time", "aria-label": ", part of the time", text: "*" }) : null)),
     h("div", { class: "more small" },
       r.shared ? h("p", { text: r.kind === "conversation"
         ? `* ${spell(r.minutes)} of the ${spell(r.span)} from start to end. The rest went to another project, or was a long pause on a question.`
@@ -618,7 +639,7 @@ function later(repo, label, run, undo) {
 /** Every ticket that needs the maintainer, or with `stage` every ticket in that one column. */
 function renderDeck(repo, stage = "", { live = false } = {}) {
   const deck = `${repo.full}/${stage}`;
-  if (state.deck !== deck) { state.hidden = new Set(); state.order = []; }   // a left swipe lasts until the deck is opened again
+  if (state.deck !== deck) { state.hidden = new Set(); state.top = ""; }   // a left swipe lasts until the deck is opened again
   state.deck = deck;
   const again = () => { if (state.deck === deck) renderDeck(repo, stage); };
   const all = ticketsOf(repo.full);
@@ -628,10 +649,10 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
     ...COLUMNS.map(([id, label]) => [id, label, columnCards(all, id).length]).filter(([id, , n]) => n || id === stage)
       .map(([id, label, n]) => h("option", { value: id, selected: id === stage, text: `${label} (${count(n)})` })));
   const back = h("div", { class: "filters" }, h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), pick);
-  // a ticket that comes in while the deck is open goes behind the ones that were there
+  // a ticket that comes in while the deck is open goes behind the card on screen, whatever its place
   const cards = stage ? columnCards(all, stage, state.hidden) : deckCards(all, state.hidden);
-  state.order.push(...cards.map((c) => c.key).filter((k) => !state.order.includes(k)));
-  cards.sort((a, b) => state.order.indexOf(a.key) - state.order.indexOf(b.key));
+  cards.sort((a, b) => (b.key === state.top) - (a.key === state.top));
+  state.top = cards.length ? cards[0].key : "";
   const place = `1 of ${count(cards.length)}`;
   if (live && cards.length && cards[0].ticket === state.shown) {       // the card on screen stays as it is
     $app.querySelector(".swipe .count").textContent = place;
@@ -646,73 +667,132 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
   }
   const c = cards[0];
   const t = c.ticket;
-  const kindText = { proposal: "Proposal waiting for your OK", question: "Question", testing: "Ready to test",
-    attention: "Needs your attention", go: "Ready to build",
-    look: t.status === "artifacts-ready" ? "Ready to build, you gave your go" : nameOf(t.status) }[c.kind];
-  const right = rightSwipe(c);
+  const next = cards.find((x, i) => i && x.kind === "proposal");
+  if (next) questionsOf(repo, next.ticket);                    // read ahead, so its card has them when it comes
+  const open = c.kind === "proposal" ? questionsOf(repo, t) : { left: [], of: 0 };
+  const right = rightSwipe(c, { left: open.left.length });
+  const hide = () => { state.hidden.add(c.key); };
+  const show = () => { state.hidden.delete(c.key); };
+  // what was done shows at once and is written after the Undo time. Undo brings the card back; when the write fails it
+  // comes back behind the card that is on screen by then, where something may be half typed
+  const act = (what, { lines, fields = null, expect }, mark, unmark) => {
+    mark();
+    again();
+    later(t.repo, `${what}: ${t.title}`, async () => {
+      const ok = await perform(t, { lines, fields, expect, summary: what.toLowerCase() });
+      unmark(ok);
+      if (state.deck === deck) renderDeck(repo, stage, { live: true });
+      return ok;
+    }, () => { unmark(false); state.top = c.key; again(); });
+  };
   const body = [];
+  let ask = null;
   if (c.kind === "question") {
-    body.push(h("p", { class: "question", text: t.question }));
-    if (t.options.length) body.push(h("ul", { class: "options" }, ...t.options.map((o) => h("li", { class: o === t.pick ? "pick" : "", text: o === t.pick ? `${o} (Claude's pick)` : o }))));
+    ask = parseQuestion(t.rawQuestion);
+    body.push(answerBox(ask, (answer) => act(`Answered: ${answer}`, { lines: [`Answer: ${answer}`], expect: ["feedback"] }, hide, (ok) => { if (!ok) show(); })));
+  } else if (c.kind === "proposal" && open.left.length) {
+    const { raw, line } = open.left[0];
+    ask = parseQuestion(raw);
+    const mark = () => state.given.set(id(t), [...(state.given.get(id(t)) || []), raw]);
+    const unmark = () => state.given.set(id(t), (state.given.get(id(t)) || []).filter((x) => x !== raw));
+    body.push(answerBox(ask, (answer) => act(`Answered: ${answer}`, { lines: [line(ask.text, answer)], expect: ["proposal"] }, mark, unmark),
+      { heading: `Question ${open.of - open.left.length + 1} of ${open.of}` }));
+  } else if (c.kind === "proposal" && open.note) {
+    body.push(h("p", { class: "muted", text: open.note }));
   } else if (c.kind === "testing" && t.try) {
     body.push(h("p", {}, h("strong", { text: "Try: " }), t.try));
   } else if (c.kind === "attention" && t.note) {
     body.push(h("p", { text: t.note }));
-  } else if (t.status === "artifacts-ready") {
-    const waits = t.dependsOn.filter((d) => all.some((x) => x.name === d && !closed(x)));
-    if (waits.length) body.push(h("p", {}, h("strong", { text: "Waits for: " }), waits.join(", ")));
-    if (c.kind === "go") body.push(h("p", { class: "muted", text: "A go doesn't start anything. Claude asks before it builds." }));
+  } else if (c.kind === "go") {
+    body.push(h("p", { class: "muted", text: "A go doesn't start anything. Claude asks before it builds." }));
   }
+  const waits = waitsFor(t, all, state.reading.has(repo.full));
+  if (waits) body.unshift(h("p", { class: "muted small", text: `Waits for: ${waits}` }));
+  const said = latest(t);
+  if (said) {
+    body.push(h("div", { class: "latest small" },
+      h("div", { class: "muted", text: [said.who === "maintainer" ? "You" : said.who === "claude" ? "Claude" : "", said.at].filter(Boolean).join(", ") }),
+      h("p", { text: said.text }),
+      said.text.length > 140 ? h("a", { href: ticketHash(t.repo, t.name), text: "More" }) : null));
+  }
+  const does = right && (c.kind === "proposal" && open.left.length
+    ? `approves it, with Claude's picks for the ${open.left.length === 1 ? "question" : `${open.left.length} questions`} left` : `${right.label[0].toLowerCase()}${right.label.slice(1)}`);
   const el = h("article", { class: "swipe" },
-    h("div", { class: "meta" }, h("span", { class: "chip", text: kindText }), h("span", { class: "count", text: place })),
+    h("div", { class: "meta" }, h("span", { class: `standing ${t.status}`, text: standing(t) }), h("span", { class: "count", text: place })),
     h("h1", { text: t.title }),
     t.spokenSummary ? h("p", { class: "summary", text: t.spokenSummary }) : null,
     ...body,
-    h("div", { class: "hint muted small", text: right ? `Swipe right: ${right.label[0].toLowerCase()}${right.label.slice(1)}. Left: later.` : "Swipe right to open it. Left: later." }));
+    h("div", { class: "hint muted small", text: right ? `Swipe right: ${does}. Left: later.` : "Swipe right to open it. Left: later." }));
   const go = (dir) => {
-    if (dir === "left") { state.hidden.add(c.key); again(); return; }
+    if (dir === "left") { hide(); again(); return; }
     if (!right) { location.hash = ticketHash(t.repo, t.name); return; }
-    state.hidden.add(c.key);
-    again();
-    later(t.repo, `${t.title}: ${right.label}`, () => perform(t, {
-      lines: right.lines, fields: right.fields || null, summary: right.label.toLowerCase(),
-      expect: c.kind === "testing" ? ["testing"] : c.kind === "proposal" ? ["proposal"] : c.kind === "go" ? ["artifacts-ready"] : null,
-    }).then((ok) => { if (!ok) state.hidden.delete(c.key); again(); return ok; }), () => { state.hidden.delete(c.key); again(); });
+    act(right.label, { lines: right.lines, fields: right.fields, expect: [t.status] }, hide, (ok) => { if (!ok) show(); });
   };
   swipeable(el, go);
+  const press = right && c.kind !== "question" ? (c.kind === "proposal" ? (open.left.length ? "Approve with the picks" : "Approve proposal") : right.label) : "";
   render(back, el, h("div", { class: "row deck-buttons" },
     h("button", { text: "Later", onclick: () => go("left") }),
-    h("button", { class: "icon", title: "Read aloud", "aria-label": "Read aloud", text: "\ud83d\udd0a", onclick: () => speak(t) }),
-    h("a", { class: "button", href: ticketHash(t.repo, t.name), text: "Open" }),
-    h("button", { class: "primary", text: right ? right.label.replace(/^Answered: /, "Answer: ").replace("Proposal approved", "Approve proposal") : "Open", onclick: () => go("right") })));
+    h("button", { class: "icon", title: "Read aloud", "aria-label": "Read aloud", text: "\ud83d\udd0a", onclick: () => speak(ask ? { ...t, ...ask, question: ask.text } : t) }),
+    h("a", { class: press ? "button" : "button primary", href: ticketHash(t.repo, t.name), text: "Open" }),
+    press ? h("button", { class: "primary", text: press, onclick: () => go("right") }) : null));
   state.shown = t;
 }
 
+/**
+ * A proposal's questions that nobody has answered, on the board or aloud: {left: [{raw, line}], of, note}. They are in its
+ * proposal.md, which is read when its card comes up; until then `note` says so. `line` makes the line for the history.
+ */
+function questionsOf(repo, t) {
+  const own = asks(t) ? [{ raw: t.rawQuestion, line: (q, a) => `Answer: ${a}` }] : [];
+  const text = t.proposalSha ? blobs.get(t.proposalSha) : "";
+  if (text == null && !state.asked.has(t.proposalSha)) {
+    const landed = (problem) => {
+      state.asked.set(t.proposalSha, problem);
+      const typing = [...$app.querySelectorAll("textarea")].some((x) => x.value.trim() || x === document.activeElement);
+      if (state.shown === t && state.route.tab === "review" && !state.dragging && !typing) renderDeck(repo, state.route.stage);
+    };
+    state.asked.set(t.proposalSha, "Reading its questions\u2026");
+    if (!state.gh) state.gh = new GitHub(settings.token, { blobCache: blobs });
+    state.gh.blob(repo.owner, repo.name, t.proposalSha, { now: true }).then(() => landed(""), () => landed("Its questions couldn't be read. Open the ticket to see the proposal."));
+  }
+  const all = proposalQuestions(text);
+  const given = state.given.get(id(t)) || [];
+  const left = [...own, ...unanswered(all, t.entries).map((raw) => ({ raw, line: (q, a) => `Q: ${q} A: ${a}` }))].filter((x) => !given.includes(x.raw));
+  return { left, of: own.length + all.length, note: text == null ? state.asked.get(t.proposalSha) : "" };
+}
+
+/** Follow a finger or the mouse sideways. A drag may start on a button; under ten pixels it is a tap on it. */
 function swipeable(el, go) {
-  let x0 = null, dx = 0;
-  el.addEventListener("pointerdown", (e) => { x0 = e.clientX; dx = 0; state.dragging = true; el.setPointerCapture(e.pointerId); el.style.transition = "none"; });
+  let x0 = null, dx = 0, moved = false;
+  el.addEventListener("pointerdown", (e) => {
+    if (e.target.closest && e.target.closest("textarea")) return;      // there it marks words
+    x0 = e.clientX; dx = 0; moved = false; state.dragging = true;
+  });
   el.addEventListener("pointermove", (e) => {
     if (x0 == null) return;
     dx = e.clientX - x0;
+    if (!moved && Math.abs(dx) < 10) return;
+    if (!moved) { moved = true; el.setPointerCapture(e.pointerId); el.style.transition = "none"; }
     el.style.transform = `translateX(${dx}px) rotate(${dx / 30}deg)`;
     el.dataset.lean = dx > 40 ? "right" : dx < -40 ? "left" : "";
   });
-  const end = () => {
+  const end = (e) => {
     if (x0 == null) return;
     x0 = null;
     state.dragging = false;
     el.style.transition = "";
     const width = el.offsetWidth || 300;
-    if (Math.abs(dx) > width * 0.3) {
+    if (moved && e.type === "pointerup" && Math.abs(dx) > width * 0.3) {
       el.style.transform = `translateX(${Math.sign(dx) * width * 1.5}px)`;
       setTimeout(() => go(dx > 0 ? "right" : "left"), 150);
     } else {
       el.style.transform = ""; el.dataset.lean = "";
-      if (state.late) { state.late = false; redraw(); }      // something came in while the card was held
+      if (state.late) { state.late = false; setTimeout(redraw); }      // something came in while the card was held
     }
   };
   el.addEventListener("pointerup", end);
   el.addEventListener("pointercancel", end);
+  el.addEventListener("click", (e) => { if (moved) { e.preventDefault(); e.stopPropagation(); moved = false; } }, true);
 }
 
 // ---------------------------------------------------------------- ticket view
@@ -728,9 +808,10 @@ function renderTicket(repo, name) {
     h("h1", { text: t.title }),
     t.spokenSummary ? h("p", { class: "summary", text: t.spokenSummary }) : null,
   ];
+  if (t.dependsOn.length) parts.push(needsList(repo, t));
   const done = () => { if (state.route.repo === repo.full && state.route.ticket === name) renderTicket(repo, name); };
 
-  if (t.question && !closed(t)) parts.push(questionBox(t, done));
+  if (asks(t)) parts.push(questionBox(t, done));
   if (t.status === "feedback" && !t.question) {
     parts.push(decisionBox(t.note ? `Needs your attention: ${t.note}` : "Needs your attention.", [],
       (note) => perform(t, { lines: [`Answer: ${note}`], expect: ["feedback"], summary: "answered" }), done, "Your notes are the answer: Claude goes on from them."));
@@ -746,7 +827,7 @@ function renderTicket(repo, name) {
     ], (note) => perform(t, { lines: [`Note: ${note}`], fields: { status: "artifacts-ready" }, expect: ["testing"], summary: "notes from testing" }), done,
     "Notes send it back to be fixed."));
   }
-  if (t.status === "artifacts-ready" && !t.question) {
+  if (t.status === "artifacts-ready") {
     parts.push(decisionBox(t.go ? "You gave this your go. Claude asks before it builds." : "Planned and ready to build. A go doesn't start anything: Claude asks before it builds.",
       t.go ? [] : [["Go", () => perform(t, { lines: ["Answer: Go"], expect: ["artifacts-ready"], summary: "go" })]],
       (note) => perform(t, { lines: [`Note: ${note}`], expect: ["artifacts-ready"], summary: "notes on the plan" }), done, t.go ? "Notes take the go back." : ""));
@@ -768,24 +849,43 @@ function renderTicket(repo, name) {
   state.shown = t;
 }
 
-function questionBox(t, done) {
-  const box = h("section", { class: "decide" }, h("p", { class: "question", text: t.question }));
-  const send = async (answer) => {
-    if (!answer.trim()) return;
-    box.querySelectorAll("button, input, textarea").forEach((b) => { b.disabled = true; });
-    if (await perform(t, { lines: [`Answer: ${answer.trim()}`], summary: "answered" })) { toast("Answer saved."); done(); }
-    else box.querySelectorAll("button, input, textarea").forEach((b) => { b.disabled = false; });
-  };
-  if (t.options.length && !t.multi) {
-    box.append(h("div", { class: "row wrap" }, ...t.options.map((o) => h("button", { class: o === t.pick ? "primary" : "", onclick: () => send(o), text: o === t.pick ? `${o} \u2605` : o }))));
-  } else if (t.options.length) {
-    const boxes = t.options.map((o) => h("label", { class: "check" }, h("input", { type: "checkbox", value: o, checked: o === t.pick }), o));
+/** Every ticket this one depends on, where each stands, and a way to it. */
+function needsList(repo, t) {
+  const on = dependencies(t, ticketsOf(repo.full));
+  const reading = state.reading.has(repo.full);
+  return h("section", { class: "needing" }, h("h2", { text: on.some((d) => d.why) && !closed(t) ? "Waits for" : "Built on" }),
+    h("ul", { class: "needs" }, ...on.map((d) => h("li", { class: d.why ? "" : "done" },
+      d.ticket ? h("a", { href: ticketHash(repo.full, d.name), text: d.ticket.title }) : h("span", { text: d.name }),
+      h("span", { class: "small", text: d.ticket ? `${d.why ? "" : "\u2713 "}${nameOf(d.ticket.status)}` : reading ? "Still reading" : "Not found" })))));
+}
+
+/** A question with a button for each answer it suggests, Claude's pick marked, and a box for other words. */
+function answerBox(q, send, { heading = "" } = {}) {
+  const picked = pickedOption(q);
+  const box = h("section", { class: "decide" }, heading ? h("p", { class: "muted small", text: heading }) : null, h("p", { class: "question", text: q.text }));
+  const say = (answer) => { if (answer.trim()) send(answer.trim(), box); };
+  if (q.options.length && !q.multi) {
+    box.append(h("div", { class: "answers" }, ...q.options.map((o) => h("button", { class: o === picked ? "primary" : "", onclick: () => say(o), text: o === picked ? `${o}\u00a0\u2605` : o }))));
+  } else if (q.options.length) {
+    const boxes = q.options.map((o) => h("label", { class: "check" }, h("input", { type: "checkbox", value: o, checked: o === picked }), o));
     box.append(h("div", { class: "checks" }, ...boxes),
-      h("button", { class: "primary", text: "Send", onclick: () => send(boxes.map((l) => l.firstChild).filter((i) => i.checked).map((i) => i.value).join("; ")) }));
+      h("button", { class: "primary", text: "Send", onclick: () => say(boxes.map((l) => l.firstChild).filter((i) => i.checked).map((i) => i.value).join("; ")) }));
   }
-  const free = h("textarea", { rows: 2, placeholder: t.options.length ? "Or answer in your own words" : "Your answer" });
-  box.append(free, h("button", { text: "Send answer", onclick: () => send(free.value) }));
+  if (q.pick && !picked.toLowerCase().startsWith(q.pick.toLowerCase())) box.append(h("p", { class: "muted small", text: `Claude's pick: ${q.pick}` }));
+  const free = h("textarea", { rows: 1, placeholder: q.options.length ? "Or answer in your own words" : "Your answer" });
+  const own = h("div", { class: "own" }, free, h("button", { text: "Send answer", onclick: () => say(free.value) }));
+  free.addEventListener("focus", () => { free.rows = 3; own.classList.add("open"); });
+  box.append(own);
   return box;
+}
+
+function questionBox(t, done) {
+  const lock = (box, on) => box.querySelectorAll("button, input, textarea").forEach((b) => { b.disabled = on; });
+  return answerBox(parseQuestion(t.rawQuestion), async (answer, box) => {
+    lock(box, true);
+    if (await perform(t, { lines: [`Answer: ${answer}`], summary: "answered" })) { toast("Answer saved."); done(); }
+    else lock(box, false);
+  });
 }
 
 function decisionBox(text, buttons, onNote, done, noteHint = "") {
@@ -801,7 +901,7 @@ function decisionBox(text, buttons, onNote, done, noteHint = "") {
 
 function conversation(t) {
   if (!t.entries.length) return h("p", { class: "muted", text: "Nothing yet." });
-  return h("ol", { class: "conversation" }, ...[...t.entries].reverse().map((e) => h("li", { class: e.who || "log" },
+  return h("ol", { class: "conversation" }, ...t.entries.map((e) => h("li", { class: e.who || "log" },
     h("div", { class: "when muted small", text: [e.at, e.who === "maintainer" ? "you" : e.who, e.where].filter(Boolean).join(" \u00b7 ") }),
     ...e.lines.map(([kind, text]) => {
       const shown = kind === "Question" ? parseQuestion(text) : null;

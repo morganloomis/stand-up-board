@@ -23,8 +23,9 @@ const AT_ONCE = 8;                     // GitHub allows 100 for one person; this
 export class Queue {
   constructor(limit = AT_ONCE) { this.limit = limit; this.first = ""; this.running = 0; this.jobs = []; }
 
-  add(group, run) {
-    return new Promise((done, fail) => { this.jobs.push({ group, run, done, fail }); this.next(); });
+  /** `now` puts it ahead of the others: the page is waiting for this one. */
+  add(group, run, now = false) {
+    return new Promise((done, fail) => { this.jobs[now ? "unshift" : "push"]({ group, run, done, fail }); this.next(); });
   }
 
   next() {
@@ -102,7 +103,7 @@ export class GitHub {
   }
 
   /** A file's text by its SHA, in turn with the others that are asked for. One that fails is tried once more. */
-  async blob(owner, repo, sha) {
+  async blob(owner, repo, sha, { now = false } = {}) {
     if (this.blobs.has(sha)) return this.blobs.get(sha);
     return this.queue.add(`${owner}/${repo}`, async () => {
       if (this.blobs.has(sha)) return this.blobs.get(sha);
@@ -111,7 +112,7 @@ export class GitHub {
       const text = b64decode(b.content);
       this.blobs.set(sha, text);
       return text;
-    });
+    }, now);
   }
 
   /** Ask for nothing more, and keep nothing more: the token is being replaced or forgotten. */

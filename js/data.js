@@ -17,12 +17,12 @@ export function readMarker(text) {
   return { project: value("project"), words: words.length ? words : null };
 }
 
-/** Group a repo tree's ticket files: [{name, place, folder, ticket, conversation, archived}]. */
-export function ticketFiles(tree) {
+/** Group a repo tree's ticket files, the archived ones among the last few or in `named`: [{name, place, folder, archived, planWritten, and the SHA of ticket, conversation, proposal}]. */
+export function ticketFiles(tree, named = new Set()) {
   const by = new Map();
-  const paths = new Set(tree.map((e) => e.path));
+  const paths = new Map(tree.map((e) => [e.path, e.sha]));
   const add = (key, info, kind, sha) => {
-    if (!by.has(key)) by.set(key, { ...info, ticket: null, conversation: null, planWritten: paths.has(`${info.folder}/tasks.md`) });
+    if (!by.has(key)) by.set(key, { ...info, ticket: null, conversation: null, proposal: paths.get(`${info.folder}/proposal.md`) || null, planWritten: paths.has(`${info.folder}/tasks.md`) });
     by.get(key)[kind] = sha;
   };
   const archived = [];
@@ -44,7 +44,7 @@ export function ticketFiles(tree) {
     (f.archived ? archived : out).push(f);
   }
   archived.sort((a, b) => b.folder.localeCompare(a.folder));
-  return [...out, ...archived.slice(0, KEEP_ARCHIVED)];
+  return [...out, ...archived.filter((f, i) => i < KEEP_ARCHIVED || named.has(f.name))];
 }
 
 /**
@@ -67,16 +67,18 @@ async function readProject(gh, r, { rank, onFound, onList, onFile, onTicket }) {
   const missing = (f) => shas(f).filter((sha) => !gh.blobs.has(sha));
   const made = (f, ticketText, conversationText) => ({
     ...summarize({ repo: r.full_name, name: f.name, place: f.place, ticketText, conversationText, archived: f.archived, planWritten: f.planWritten }),
-    folder: f.folder,
+    folder: f.folder, proposalSha: f.proposal,
   });
   const errors = [];
   const missed = [];
   const failed = (f, e) => { errors.push(`${r.full_name} ${f.name}: ${e.message}`); missed.push({ repo: r.full_name, name: f.name, folder: f.folder }); };
   const kept = [];
   const changed = [];
+  const named = new Set();                 // what the live tickets wait for
+  const waits = (t) => { if (!t.archived) t.dependsOn.forEach((name) => named.add(name)); return t; };
   for (const f of files) {
     if (missing(f).length) { changed.push(f); continue; }
-    try { kept.push(made(f, gh.blobs.get(f.ticket), f.conversation ? gh.blobs.get(f.conversation) : "")); } catch (e) { failed(f, e); }
+    try { kept.push(waits(made(f, gh.blobs.get(f.ticket), f.conversation ? gh.blobs.get(f.conversation) : ""))); } catch (e) { failed(f, e); }
   }
   changed.sort((a, b) => rank(r.full_name, a) - rank(r.full_name, b));
   onList({ repo, tickets: kept, waiting: changed, files: changed.reduce((n, f) => n + missing(f).length, 0) });
@@ -88,13 +90,21 @@ async function readProject(gh, r, { rank, onFound, onList, onFile, onTicket }) {
     };
     try {
       const [ticketText, conversationText] = await Promise.all([text(f.ticket), text(f.conversation)]);
-      onTicket({ repo, ticket: made(f, ticketText, conversationText) });
+      onTicket({ repo, ticket: waits(made(f, ticketText, conversationText)) });
     } catch (e) {
       if (e.status === 401) throw e;
       failed(f, e);
     }
   }));
-  return { repo, errors, missed, shas: [marker.sha, ...files.flatMap(shas)] };
+  // one archived long ago is read only when a live ticket names it, to tell a canceled one from one that was built
+  const older = ticketFiles(tree, named).filter((f) => !files.some((x) => x.folder === f.folder));
+  await Promise.all(older.map(async (f) => {
+    try { onTicket({ repo, ticket: made(f, await gh.blob(r.owner.login, r.name, f.ticket), "") }); } catch (e) {
+      if (e.status === 401) throw e;
+      failed(f, e);
+    }
+  }));
+  return { repo, errors, missed, shas: [marker.sha, ...[...files, ...older].flatMap((f) => [...shas(f), f.proposal].filter(Boolean))] };
 }
 
 const nothing = () => {};

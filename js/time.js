@@ -81,6 +81,15 @@ export function byDay(rows) {
   return [...days.values()].sort((a, b) => b.key.localeCompare(a.key));
 }
 
+/** One line for each project in a day's rows: [{repo, conversation, machine, rows}], the most conversation first and a
+ *  project that was only built last. The two totals can overlap, so they stay apart. */
+export function byProject(rows) {
+  const by = new Map();
+  for (const r of rows) by.set(r.repo, [...(by.get(r.repo) || []), r]);
+  return [...by].map(([repo, own]) => ({ repo, conversation: total(own, "conversation"), machine: total(own, "machine"), rows: own }))
+    .sort((a, b) => b.conversation - a.conversation || b.machine - a.machine || a.repo.project.localeCompare(b.repo.project));
+}
+
 /** 5 min, 1 h, 1 h 5 min */
 export function spell(minutes) {
   const h = Math.floor(minutes / 60), m = minutes % 60;

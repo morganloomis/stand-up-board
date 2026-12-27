@@ -8,11 +8,17 @@ each, and the board opens on the project you used last.
 Approved and Canceled. A ticket Claude is working on is on none of them until it needs you or is ready to
 test. It lets you:
 
-- answer Claude's questions with a tap (buttons, or checkboxes when several answers fit);
+- see what a ticket waits for: its card names the tickets it needs first, and its page lists them all with where each stands.
+  It stops waiting once the other one is in Testing;
+- read a ticket's conversation from top to bottom, the oldest entry first;
+- answer Claude's questions with a tap (buttons, or checkboxes when several answers fit), or in your own words;
 - approve a proposal, so Claude can write the design, specs and tasks;
 - approve a ticket you've tested, or send notes back;
-- swipe through everything in the project that needs you in **Review**: right to approve or take Claude's pick,
-  left to put it off until you next open the deck;
+- swipe through everything in the project that needs you in **Review**: first Feedback, then Proposal, then Testing, the
+  same tickets as in those columns. Right approves or takes Claude's pick, left puts it off until you next open the
+  deck. Each card starts with its column and what it waits for, and ends with the latest entry of the conversation;
+- answer on the card itself, with a few seconds to undo. A proposal's open questions come one at a time. Answering them
+  isn't the OK; swiping right is, and it takes Claude's picks for the ones you left;
 - review one column at a time, from **Review** on the column or the list above the card. On a ticket that is ready to build,
   right gives it your go, which starts nothing: Claude asks before it builds. Where there's nothing to decide,
   right opens the ticket;
@@ -22,8 +28,9 @@ The board never shows a ticket that is out of date. It asks GitHub what changed,
 each of the others as it is read, eight files at a time. A bar under the tabs shows how far it is, and until it is
 done the counts say "so far". With no connection it shows everything as last read, with a line that says so.
 
-**Timesheet** shows the project's time for a week, day by day: conversation or machine time, start, end and total.
-Tap a row for its ticket and note. **Whole week**, on the project list, shows every project's time together.
+**Timesheet** shows the project's time for a week, one line for each day with its conversation total and its machine
+total. Tap a line for the single starts and ends, and one of those for its ticket and note. **Whole week**, on the
+project list, shows every project: a line for each one under each day.
 The two kinds are never added together, because a build can run while you talk. The kit writes the time to
 each repo's `time-log` branch (its WORKFLOW.md, "Time"); the board only reads it.
 
