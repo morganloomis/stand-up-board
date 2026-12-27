@@ -17,11 +17,37 @@ function b64encode(text) {
   return btoa(bin);
 }
 
+const AT_ONCE = 8;                     // GitHub allows 100 for one person; this leaves room for their other devices
+
+/** Requests waiting their turn, a few at a time. Those of the group in `first` go before the others. */
+export class Queue {
+  constructor(limit = AT_ONCE) { this.limit = limit; this.first = ""; this.running = 0; this.jobs = []; }
+
+  add(group, run) {
+    return new Promise((done, fail) => { this.jobs.push({ group, run, done, fail }); this.next(); });
+  }
+
+  next() {
+    while (this.running < this.limit && this.jobs.length) {
+      const at = this.jobs.findIndex((j) => j.group === this.first);
+      const [job] = this.jobs.splice(Math.max(at, 0), 1);
+      this.running++;
+      job.run().then(job.done, job.fail).finally(() => { this.running--; this.next(); });
+    }
+  }
+
+  clear() { this.jobs = []; }
+}
+
+/** GitHub said something that asking again won't change: the token, a permission, too many requests, not there. */
+const final = (e) => e.status >= 400 && e.status < 500;
+
 export class GitHub {
   constructor(token, { fetchImpl = (...a) => fetch(...a), blobCache = new Map() } = {}) {
     this.token = token;
     this.fetch = fetchImpl;
     this.blobs = blobCache;            // sha -> text; a blob never changes, so it never goes stale
+    this.queue = new Queue();
     this.expires = null;               // the token's expiry, when GitHub tells us
     this.rate = null;
   }
@@ -75,13 +101,21 @@ export class GitHub {
     return t ? t.tree : [];
   }
 
+  /** A file's text by its SHA, in turn with the others that are asked for. One that fails is tried once more. */
   async blob(owner, repo, sha) {
     if (this.blobs.has(sha)) return this.blobs.get(sha);
-    const b = await this.request(`/repos/${owner}/${repo}/git/blobs/${sha}`);
-    const text = b64decode(b.content);
-    this.blobs.set(sha, text);
-    return text;
+    return this.queue.add(`${owner}/${repo}`, async () => {
+      if (this.blobs.has(sha)) return this.blobs.get(sha);
+      const ask = () => this.request(`/repos/${owner}/${repo}/git/blobs/${sha}`);
+      const b = await ask().catch((e) => { if (final(e)) throw e; return ask(); });
+      const text = b64decode(b.content);
+      this.blobs.set(sha, text);
+      return text;
+    });
   }
+
+  /** Ask for nothing more, and keep nothing more: the token is being replaced or forgotten. */
+  stop() { this.queue.clear(); this.blobs = new Map(); }
 
   /** {text, sha} of a file on a branch, or null when it is missing. */
   async file(owner, repo, path, branch) {

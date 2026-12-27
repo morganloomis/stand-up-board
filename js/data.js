@@ -47,8 +47,12 @@ export function ticketFiles(tree) {
   return [...out, ...archived.slice(0, KEEP_ARCHIVED)];
 }
 
-/** One repo read whole: null when stand-up isn't installed there. `onFound` runs before its tickets are read. */
-async function readProject(gh, r, onFound) {
+/**
+ * One repo, read ticket by ticket; null when stand-up isn't installed there. The list of its files comes first
+ * and says which tickets have changed since they were last read: `onList` gets the others at once, and `onTicket`
+ * each changed one as soon as its own files are in, in the order of `rank`.
+ */
+async function readProject(gh, r, { rank, onFound, onList, onFile, onTicket }) {
   const tree = await gh.tree(r.owner.login, r.name, r.default_branch);
   const marker = tree.find((e) => e.path === MARKER && e.type === "blob");
   if (!marker) return null;
@@ -58,47 +62,78 @@ async function readProject(gh, r, onFound) {
     project: said.project || r.name, words: said.words,
   };
   onFound(repo);
-  const tickets = [];
+  const files = ticketFiles(tree);
+  const shas = (f) => [f.ticket, f.conversation].filter(Boolean);
+  const missing = (f) => shas(f).filter((sha) => !gh.blobs.has(sha));
+  const made = (f, ticketText, conversationText) => ({
+    ...summarize({ repo: r.full_name, name: f.name, place: f.place, ticketText, conversationText, archived: f.archived, planWritten: f.planWritten }),
+    folder: f.folder,
+  });
   const errors = [];
-  for (const f of ticketFiles(tree)) {
-    try {
-      const ticketText = await gh.blob(r.owner.login, r.name, f.ticket);
-      const conversationText = f.conversation ? await gh.blob(r.owner.login, r.name, f.conversation) : "";
-      tickets.push({ ...summarize({ repo: r.full_name, name: f.name, place: f.place, ticketText, conversationText, archived: f.archived, planWritten: f.planWritten }), folder: f.folder });
-    } catch (e) {
-      errors.push(`${r.full_name} ${f.name}: ${e.message}`);
-    }
+  const missed = [];
+  const failed = (f, e) => { errors.push(`${r.full_name} ${f.name}: ${e.message}`); missed.push({ repo: r.full_name, name: f.name, folder: f.folder }); };
+  const kept = [];
+  const changed = [];
+  for (const f of files) {
+    if (missing(f).length) { changed.push(f); continue; }
+    try { kept.push(made(f, gh.blobs.get(f.ticket), f.conversation ? gh.blobs.get(f.conversation) : "")); } catch (e) { failed(f, e); }
   }
-  return { repo, tickets, errors };
+  changed.sort((a, b) => rank(r.full_name, a) - rank(r.full_name, b));
+  onList({ repo, tickets: kept, waiting: changed, files: changed.reduce((n, f) => n + missing(f).length, 0) });
+  await Promise.all(changed.map(async (f) => {
+    const text = (sha) => {
+      if (!sha) return "";
+      const wasMissing = !gh.blobs.has(sha);
+      return gh.blob(r.owner.login, r.name, sha).finally(() => { if (wasMissing) onFile(repo); });
+    };
+    try {
+      const [ticketText, conversationText] = await Promise.all([text(f.ticket), text(f.conversation)]);
+      onTicket({ repo, ticket: made(f, ticketText, conversationText) });
+    } catch (e) {
+      if (e.status === 401) throw e;
+      failed(f, e);
+    }
+  }));
+  return { repo, errors, missed, shas: [marker.sha, ...files.flatMap(shas)] };
 }
 
+const nothing = () => {};
+
 /**
- * Read every repo the token can see that has stand-up installed. The project named `first` is read
- * whole before any other, so it can be shown at once; the rest follow side by side.
- * `onFound(repo)` runs when a project is known, `onRead({repo, tickets, errors})` when it is read.
- * Returns {repos, errors}: every project found, and what could not be read.
+ * Read every repo the token can see that has stand-up installed. The changed files of the project named `first`
+ * are asked for before any other's. The callbacks say what is in as it comes: `onFound(repo)`;
+ * `onList({repo, tickets, waiting, files})` with the tickets that haven't changed, the ones to come and how many
+ * files that takes; `onFile(repo)`; `onTicket({repo, ticket})`; `onRead({repo})`; `onFailed(full name)`.
+ * Returns {repos, errors, failed, missed, shas}: every project found, what could not be read, and the files in use.
  */
-export async function loadBoard(gh, { first = "", onFound = () => {}, onRead = () => {} } = {}) {
+export async function loadBoard(gh, { first = "", rank = () => 0, onFound = nothing, onList = nothing, onFile = nothing, onTicket = nothing, onRead = nothing, onFailed = nothing } = {}) {
   const all = (await gh.repos()).filter((r) => !r.archived);
-  const repos = [];
-  const errors = [];
-  const failed = [];
-  const read = async (r) => {
+  const out = { repos: [], errors: [], failed: [], missed: [], shas: [] };
+  let unreachable = null;
+  const read = async (r, on = {}) => {
     try {
-      const got = await readProject(gh, r, (repo) => { repos.push(repo); onFound(repo); });
+      const got = await readProject(gh, r, { rank, onFile, onTicket, onFound: (repo) => { out.repos.push(repo); onFound(repo); }, onList: (x) => { onList(x); if (on.listed) on.listed(); } });
       if (!got) return;
-      errors.push(...got.errors);
+      out.errors.push(...got.errors);
+      out.missed.push(...got.missed);
+      out.shas.push(...got.shas);
       onRead(got);
     } catch (e) {
       if (e.status === 401) throw e;
-      errors.push(`${r.full_name}: ${e.message}`);
-      failed.push(r.full_name);
+      if (!e.status) unreachable = e;
+      out.errors.push(`${r.full_name}: ${e.message}`);
+      out.failed.push(r.full_name);
+      onFailed(r.full_name);
     }
   };
+  // the others start once the first one's files are all asked for, so they never go ahead of it
+  gh.queue.first = first;
   const start = all.find((r) => r.full_name === first);
-  if (start) await read(start);
-  await Promise.all(all.filter((r) => r !== start).map(read));
-  return { repos, errors, failed };
+  let whole;
+  if (start) await new Promise((listed, broke) => { whole = read(start, { listed }); whole.then(listed, broke); });
+  await Promise.all([whole, ...all.filter((r) => r !== start).map((r) => read(r))]);
+  if (unreachable && out.failed.length === all.length) throw unreachable;      // the connection went after the first answer
+  return out;
 }
 
 /** A project's open pull requests, most recently changed first. */

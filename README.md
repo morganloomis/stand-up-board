@@ -18,6 +18,10 @@ test. It lets you:
   right opens the ticket;
 - hear any card read aloud.
 
+The board never shows a ticket that is out of date. It asks GitHub what changed, shows the tickets that didn't at once, and
+each of the others as it is read, eight files at a time. A bar under the tabs shows how far it is, and until it is
+done the counts say "so far". With no connection it shows everything as last read, with a line that says so.
+
 **Timesheet** shows the project's time for a week, day by day: conversation or machine time, start, end and total.
 Tap a row for its ticket and note. **Whole week**, on the project list, shows every project's time together.
 The two kinds are never added together, because a build can run while you talk. The kit writes the time to

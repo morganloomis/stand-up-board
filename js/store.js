@@ -1,7 +1,7 @@
 // What the board keeps on this device: the token, an optional expiry date, the last project opened, the last board and
 // weeks of time read (for offline) and a cache of file contents by SHA. Nothing here is ever sent anywhere but GitHub.
 const K = { token: "standup.token", expires: "standup.expires", project: "standup.project", snapshot: "standup.snapshot.2", blobs: "standup.blobs", time: "standup.time" };
-const MAX_BLOBS = 600;
+const MAX_BLOBS = 1500;
 
 const ls = () => globalThis.localStorage;
 
@@ -40,18 +40,26 @@ export function loadTime() {
   try { return JSON.parse(ls().getItem(K.time) || "{}"); } catch { return {}; }
 }
 
-/** A Map of sha -> text kept in local storage, newest last, capped. */
+/**
+ * A Map of sha -> text kept in local storage, newest last. When there are too many, or the browser has no room
+ * for them, the ones that aren't in `inUse` (the files the projects have now) go first, then the oldest.
+ */
 export class BlobCache extends Map {
   constructor() {
     super();
     try { for (const [k, v] of JSON.parse(ls().getItem(K.blobs) || "[]")) super.set(k, v); } catch { /* fresh */ }
     this.dirty = false;
+    this.inUse = new Set();
   }
   set(k, v) { super.delete(k); super.set(k, v); this.dirty = true; return this; }
   save() {
     if (!this.dirty) return;
-    const all = [...this.entries()].slice(-MAX_BLOBS);
-    try { ls().setItem(K.blobs, JSON.stringify(all)); } catch { ls().removeItem(K.blobs); }
+    const used = (e) => this.inUse.has(e[0]);
+    const all = [...this.entries()];
+    let keep = [...all.filter((e) => !used(e)), ...all.filter(used)].slice(-MAX_BLOBS);
+    for (; keep.length; keep = keep.slice(Math.ceil(keep.length / 4))) {
+      try { ls().setItem(K.blobs, JSON.stringify(keep)); break; } catch { ls().removeItem(K.blobs); }      // full
+    }
     this.dirty = false;
   }
 }

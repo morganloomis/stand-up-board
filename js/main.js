@@ -17,6 +17,8 @@ const state = {
   gh: null, data: null, offline: false, loading: false, priority: "", hidden: new Set(), pending: null,
   route: { screen: "projects" }, deck: "", dragging: false, pulls: new Map(), acted: new Map(), problem: "",
   time: new Map(), monday: null, opened: new Set(),
+  // while GitHub is read: per project {done, files (null until its list is in), waiting}; and what to draw, and when
+  reading: new Map(), drawing: null, drew: 0, due: false, late: false, shown: null, order: [],
 };
 const blobs = new BlobCache();
 
@@ -33,6 +35,28 @@ function h(tag, props = {}, ...kids) {
   }
   for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
   return el;
+}
+
+/**
+ * Make `el`'s children the same as `kids`, and leave alone what is the same already, so that a scroll, an open list
+ * or a tap survives new cards coming in. A child with data-keep is matched by that name and updated inside.
+ */
+function patch(el, kids) {
+  const old = [...el.childNodes];
+  const now = kids.filter(Boolean).map((kid) => {
+    const keep = kid.dataset && kid.dataset.keep;
+    const at = old.findIndex((o) => (keep ? o.dataset && o.dataset.keep === keep && o.tagName === kid.tagName : o.isEqualNode(kid)));
+    if (at < 0) return kid;
+    const [same] = old.splice(at, 1);
+    if (keep) {
+      for (const { name, value } of kid.attributes) if (same.getAttribute(name) !== value) same.setAttribute(name, value);
+      for (const { name } of [...same.attributes]) if (!kid.hasAttribute(name)) same.removeAttribute(name);
+      patch(same, [...kid.childNodes]);
+    }
+    return same;
+  });
+  old.forEach((o) => o.remove());
+  now.forEach((n, i) => { if (el.childNodes[i] !== n) el.insertBefore(n, el.childNodes[i] || null); });
 }
 
 function toast(text, { action, onAction, ms = 4000 } = {}) {
@@ -56,7 +80,23 @@ const ticketsOf = (full) => state.data.tickets.filter((t) => t.repo === full);
 /** How many of a project's tickets need the maintainer; null until they have been read. */
 const needs = (repo) => (repo.read === false ? null : deckCards(ticketsOf(repo.full)).length);
 
+/** A count, which isn't the whole count while the project is still being read. */
+const soFar = (full, n) => (state.reading.has(full) ? `${n} so far` : `${n}`);
+
 // ---------------------------------------------------------------- loading
+
+const DRAW_MS = 250;                    // while tickets come in, the page is drawn at most this often
+const id = (t) => `${t.repo}/${t.folder}`;
+
+/** Which changed tickets to read first: the one that is open, then those that waited on the maintainer or are new. */
+function rankFrom(last) {
+  const was = new Map(((last && last.tickets) || []).map((t) => [id(t), t.status]));
+  return (full, f) => {
+    if (state.route.repo === full && state.route.ticket === f.name) return 0;
+    const status = was.get(`${full}/${f.folder}`);
+    return !status || ["feedback", "proposal", "testing"].includes(status) ? 1 : 2;
+  };
+}
 
 async function refresh({ quiet = false } = {}) {
   if (!settings.token) return route();
@@ -66,25 +106,54 @@ async function refresh({ quiet = false } = {}) {
   const gh = state.gh = state.gh || new GitHub(settings.token, { blobCache: blobs });
   const began = Date.now();
   const first = state.route.repo || settings.project;
-  if (!quiet || !state.data) route();
   const data = () => (state.data = state.data || { repos: [], tickets: [], errors: [], at: "" });
   const put = (repo) => { data().repos = [...data().repos.filter((r) => r.full !== repo.full), repo].sort((a, b) => a.project.localeCompare(b.project)); };
   const current = () => state.gh === gh;      // a new token, or forgetting it, ends this read
+  const last = loadSnapshot();
+  // something saved here while it was being read is newer than what was read
+  const ours = (t) => (state.acted.get(id(t)) || 0) >= began;
+  state.reading = new Map([first, ...(state.data ? state.data.repos : []).map((r) => r.full)].filter(Boolean).map((full) => [full, { done: 0, files: null, waiting: [] }]));
+  if (!quiet || !state.data) route();
   try {
     const got = await loadBoard(gh, {
-      first,
+      first, rank: rankFrom(last),
       onFound: (repo) => {
         if (!current()) return;
         const had = repoNamed(repo.full);
         put({ ...repo, read: had ? had.read !== false : false });
-        landed(repo.full);
+        if (!state.reading.has(repo.full)) state.reading.set(repo.full, { done: 0, files: null, waiting: [] });
+        landed(repo.full, { whole: true });
       },
-      onRead: ({ repo, tickets }) => {
+      onList: ({ repo, tickets, waiting, files }) => {
         if (!current()) return;
         put({ ...repo, read: true });
-        // something saved here while this repo was being read is newer than what was read
-        if ((state.acted.get(repo.full) || 0) < began) data().tickets = [...data().tickets.filter((t) => t.repo !== repo.full), ...tickets];
+        state.reading.set(repo.full, { done: 0, files, waiting: waiting.map((f) => f.name) });
+        const mine = ticketsOf(repo.full).filter(ours);
+        const kept = new Set(mine.map(id));
+        data().tickets = [...data().tickets.filter((t) => t.repo !== repo.full), ...mine, ...tickets.filter((t) => !kept.has(id(t)))];
+        landed(repo.full, { whole: true });
+      },
+      onFile: (repo) => {
+        if (!current()) return;
+        state.reading.get(repo.full).done++;
         landed(repo.full);
+      },
+      onTicket: ({ repo, ticket }) => {
+        if (!current()) return;
+        const had = data().tickets.find((t) => id(t) === id(ticket));
+        if (had && ours(had)) return;
+        data().tickets = [...data().tickets.filter((t) => t !== had), ticket];
+        landed(repo.full);
+      },
+      onRead: ({ repo }) => {
+        if (!current()) return;
+        state.reading.delete(repo.full);
+        landed(repo.full, { whole: true });
+      },
+      onFailed: (full) => {
+        if (!current()) return;
+        state.reading.delete(full);
+        landed(full, { whole: true });
       },
     });
     if (!current()) return;
@@ -92,33 +161,58 @@ async function refresh({ quiet = false } = {}) {
     data().repos = data().repos.filter((r) => known.has(r.full));
     data().tickets = data().tickets.filter((t) => known.has(t.repo));
     Object.assign(data(), { errors: got.errors, failed: got.failed, at: new Date().toISOString() });
+    if (!got.failed.length) blobs.inUse = new Set(got.shas);
     blobs.save();
     state.offline = false;
-    saveSnapshot(state.data);
-    if (got.errors.length) toast(`${got.errors.length} file${got.errors.length > 1 ? "s" : ""} could not be read.`);
+    state.loading = false;
+    remember(last, got);
+    if (got.missed.length) toast(`Couldn't read ${got.missed.map((t) => t.name).slice(0, 3).join(", ")}${got.missed.length > 3 ? ` and ${got.missed.length - 3} more` : ""}. Read again to retry.`);
+    else if (got.failed.length) toast(`Couldn't read ${got.failed.map((full) => (repoNamed(full) || { project: full }).project).join(", ")}.`);
   } catch (e) {
     if (!current()) return;
-    const snap = loadSnapshot();
     if (e.status === 401) { toast("GitHub didn't accept the token. Paste a new one."); location.hash = "#/settings"; }
-    else if (snap) { state.data = snap; state.offline = true; toast("Offline: showing the last read."); }
-    else state.problem = `Couldn't read GitHub: ${e.message}`;
+    else if (last) { state.data = last; state.offline = true; toast("Offline: showing the last read."); }
+    else { state.data = null; state.problem = `Couldn't read GitHub: ${e.message}`; }
   } finally {
-    if (current()) state.loading = false;
+    if (current()) { state.loading = false; state.reading.clear(); clearTimeout(state.drawing); state.drawing = null; }
   }
   redraw();
 }
 
-/** Something new was read: draw it where it shows, and leave the rest of the screen alone. */
-function landed(full) {
-  if (["projects", "week"].includes(state.route.screen) || state.route.repo === full) redraw();
-  else refreshNav();
+/** Keep what is on the board for when there is no connection. What couldn't be read is kept as it was `last` read. */
+function remember(last = null, { failed = [], missed = [] } = {}) {
+  if (state.loading || !state.data) return;                  // half a read isn't kept: the end of the read does it
+  const lost = new Set(missed.map(id));
+  const old = ((last && last.tickets) || []).filter((t) => (failed.includes(t.repo) || lost.has(id(t))) && !state.data.tickets.some((x) => id(x) === id(t)));
+  const had = new Set(((last && last.repos) || []).filter((r) => r.read !== false).map((r) => r.full));
+  saveSnapshot({ ...state.data, repos: state.data.repos.map((r) => ({ ...r, read: r.read !== false || had.has(r.full) })), tickets: [...state.data.tickets, ...old] });
+}
+
+/** Something new was read: draw it where it shows, now or with what else comes in shortly. */
+function landed(full, { whole = false } = {}) {
+  const r = state.route;
+  const shows = r.screen === "projects" || (r.repo === full && (whole || ["tickets", "review"].includes(r.tab))) || (whole && r.screen === "week");
+  state.due = state.due || shows;
+  if (state.drawing) return;
+  const draw = () => {
+    state.drawing = null;
+    if (Date.now() - state.drew < DRAW_MS) { state.drawing = setTimeout(draw, DRAW_MS - (Date.now() - state.drew)); return; }
+    state.drew = Date.now();
+    const all = state.due;
+    state.due = false;
+    all ? redraw() : refreshNav();
+  };
+  draw();
 }
 
 /** Draw again, unless that would wipe words being typed or a card being dragged. */
 function redraw() {
+  const r = state.route;
   const typing = [...$app.querySelectorAll("textarea")].some((t) => t.value.trim() || t === document.activeElement);
-  if (typing || state.dragging || state.route.screen === "settings") refreshNav();
-  else route();
+  if (typing || state.dragging || r.screen === "settings") { state.late = state.dragging; return refreshNav(); }
+  if (r.ticket && state.shown && ticketsOf(r.repo).includes(state.shown)) return refreshNav();      // nothing new in this one
+  if (r.tab === "review" && !r.ticket && state.shown && repoNamed(r.repo)) return renderDeck(repoNamed(r.repo), r.stage, { live: true });
+  route();
 }
 
 // ---------------------------------------------------------------- frame
@@ -143,12 +237,24 @@ function nav() {
     const on = t.id === r.tab || (t.also || []).includes(r.tab);
     return h("a", { href: projectHash(repo.full, t.id), class: on ? "on" : "", "aria-current": on ? "page" : null, text: t.label });
   }));
-  return h("nav", {}, top, tabs);
+  return h("nav", { "data-keep": "nav" }, top, tabs, progress());
+}
+
+/** The bar under the tabs while tickets are being read: the open project's, or all of them on the project list. */
+function progress() {
+  const r = state.route;
+  if (!state.loading || !(r.screen === "projects" || ["tickets", "review"].includes(r.tab))) return null;
+  const parts = r.screen === "projects" ? [...state.reading.values()] : [state.reading.get(r.repo)].filter(Boolean);
+  if (!parts.length && r.screen !== "projects") return null;
+  const sized = parts.length > 0 && parts.every((p) => p.files != null);
+  const files = parts.reduce((n, p) => n + (p.files || 0), 0), done = parts.reduce((n, p) => n + p.done, 0);
+  const says = sized && files ? `Reading ${done} of ${files}` : "Reading your tickets";
+  return h("progress", { "data-keep": "progress", "aria-label": says, title: says, max: sized && files ? files : null, value: sized && files ? String(done) : null });
 }
 
 function refreshNav() {
   const old = $app.querySelector("nav");
-  if (old) old.replaceWith(nav());
+  if (old) patch(old, [...nav().childNodes]);
 }
 
 function banners() {
@@ -163,7 +269,14 @@ function banners() {
 }
 
 function render(...content) {
+  state.shown = null;
   $app.replaceChildren(nav(), ...banners(), h("main", {}, ...content));
+}
+
+/** The same for a list that is drawn again as it grows: `name` says which, and what hasn't changed on it stays put. */
+function renderList(name, ...content) {
+  state.shown = null;
+  patch($app, [nav(), ...banners(), h("main", { "data-keep": name }, ...content)]);
 }
 
 function route() {
@@ -173,6 +286,7 @@ function route() {
   if (r.screen === "project" && r.tab !== "review" && !TABS.some((t) => t.id === r.tab)) r.tab = "tickets";
   if (r.stage && !COLUMNS.some(([id]) => id === r.stage)) r.stage = "";
   state.route = r;
+  if (state.gh && r.repo) state.gh.queue.first = r.repo;
   if (state.pending && (r.screen !== "project" || r.repo !== state.pending.repo)) state.pending.fire();
   if (r.tab !== "review" || r.ticket) state.deck = "";
   if (r.screen === "settings") return was.screen === "settings" && $app.querySelector("#token") ? refreshNav() : renderSettings();
@@ -181,7 +295,7 @@ function route() {
   if (r.screen === "projects") return renderProjects();
   if (r.screen === "week") return renderWeek();
   const repo = repoNamed(r.repo);
-  if (!repo || (repo.read === false && state.loading)) {
+  if (!repo || (repo.read === false && state.reading.has(r.repo) && ["tickets", "review"].includes(r.tab))) {
     if (state.loading) return render(h("p", { class: "muted center", text: "Reading your tickets\u2026" }));
     if (!repo && (state.data.failed || []).includes(r.repo)) return render(h("p", { class: "center", text: "This project couldn't be read." }), again);
     if (!repo) {                      // gone, or the token can't read it any more
@@ -201,7 +315,10 @@ function route() {
 // ---------------------------------------------------------------- settings
 
 function startOver() {
-  Object.assign(state, { gh: null, data: null, loading: false, offline: false, problem: "" });
+  if (state.gh) state.gh.stop();
+  clearTimeout(state.drawing);
+  Object.assign(state, { gh: null, data: null, loading: false, offline: false, problem: "", drawing: null });
+  state.reading.clear();
   state.pulls.clear();
   state.time.clear();
   blobs.clear();
@@ -248,11 +365,11 @@ function renderProjects() {
     return render(h("p", { class: "center", text: "No repos with stand-up installed are visible to this token." }),
       h("p", { class: "muted center", text: "A repo shows here once it has .stand-up.yaml and the token can read it." }), tokenLine());
   }
-  render(h("div", { class: "filters" }, h("h1", { text: "Projects" }), h("a", { class: "button", href: "#/week", text: "Whole week" })), h("div", { class: "projects" }, ...repos.map((r) => {
-    const n = needs(r);
-    const what = n == null ? "Not read yet" : n ? `${n} need${n === 1 ? "s" : ""} you` : "Nothing needs you";
-    return h("a", { class: "card", href: projectHash(r.full) }, h("span", { class: "title", text: r.project }),
-      h("span", { class: n ? "chip ask" : "muted small", "aria-label": what, text: n == null ? "\u2013" : what }));
+  renderList("projects", h("div", { class: "filters" }, h("h1", { text: "Projects" }), h("a", { class: "button", href: "#/week", text: "Whole week" })), h("div", { class: "projects", "data-keep": "list" }, ...repos.map((r) => {
+    const n = needs(r), reading = state.reading.has(r.full);
+    const what = n == null || (reading && !n) ? (reading ? "Still reading" : "Not read") : reading ? soFar(r.full, n) : n ? `${n} need${n === 1 ? "s" : ""} you` : "Nothing needs you";
+    return h("a", { class: "card", href: projectHash(r.full), "data-keep": r.full }, h("span", { class: "title", text: r.project }),
+      h("span", { class: n ? "chip ask" : "muted small", "aria-label": what, text: n == null || (reading && !n) ? "\u2013" : what }));
   })), state.loading ? h("p", { class: "muted small", text: "Still reading\u2026" }) : tokenLine());
 }
 
@@ -282,13 +399,14 @@ function renderTickets(repo) {
   const n = deckCards(all).length;
   const cols = COLUMNS.map(([id, label]) => {
     const ts = list.filter((t) => t.status === id).sort(compare);
-    return h("section", { class: `col ${id}` }, h("h2", {}, label, h("span", { class: "count", text: ts.length ? ` ${ts.length}` : "" }),
+    return h("section", { class: `col ${id}`, "data-keep": id }, h("h2", { "data-keep": "head" }, label, h("span", { class: "count", text: ts.length ? ` ${soFar(repo.full, ts.length)}` : "" }),
         ts.length ? h("a", { href: reviewHash(repo.full, id), "aria-label": `Review ${label}`, text: "Review" }) : null),
       ...ts.map((t) => card(t, { compact: ts.some(closed) })));
   });
-  render(h("div", { class: "filters" }, h("a", { class: n ? "button primary" : "button", href: reviewHash(repo.full), text: n ? `Review (${n})` : "Review" }), prSel),
-    all.length ? h("div", { class: "columns" }, ...cols)
-      : h("p", { class: "muted center", text: repo.read === false ? "This project couldn't be read. Try Read again." : "No tickets yet." }));
+  const reading = state.reading.has(repo.full);
+  renderList(`tickets ${repo.full}`, h("div", { class: "filters", "data-keep": "filters" }, h("a", { class: n ? "button primary" : "button", href: reviewHash(repo.full), "data-keep": "review", text: n ? `Review (${soFar(repo.full, n)})` : "Review" }), prSel),
+    all.length ? h("div", { class: "columns", "data-keep": "columns" }, ...cols)
+      : h("p", { class: "muted center", text: reading ? "Reading your tickets\u2026" : repo.read === false ? "This project couldn't be read. Try Read again." : "No tickets yet." }));
 }
 
 // ---------------------------------------------------------------- open pull requests
@@ -471,9 +589,11 @@ async function perform(t, { lines, fields = null, expect = null, summary }) {
   if (state.offline) { toast("Offline: nothing was changed."); return false; }
   try {
     const word = await act(state.gh, repoOf(t), t, { lines, fields, expect, summary });
-    state.acted.set(t.repo, Date.now());
     applyLocal(t, lines, fields, word);
-    saveSnapshot(state.data);
+    if (!state.data) return true;                          // the token was forgotten meanwhile
+    state.acted.set(id(t), Date.now());
+    if (!state.data.tickets.includes(t)) state.data.tickets = [...state.data.tickets.filter((x) => id(x) !== id(t)), t];   // read again meanwhile: this is newer
+    remember();
     state.route.screen === "projects" ? route() : refreshNav();
     return true;
   } catch (e) {
@@ -496,18 +616,30 @@ function later(repo, label, run, undo) {
 // ---------------------------------------------------------------- review deck
 
 /** Every ticket that needs the maintainer, or with `stage` every ticket in that one column. */
-function renderDeck(repo, stage = "") {
+function renderDeck(repo, stage = "", { live = false } = {}) {
   const deck = `${repo.full}/${stage}`;
-  if (state.deck !== deck) state.hidden = new Set();   // a left swipe lasts until the deck is opened again
+  if (state.deck !== deck) { state.hidden = new Set(); state.order = []; }   // a left swipe lasts until the deck is opened again
   state.deck = deck;
   const again = () => { if (state.deck === deck) renderDeck(repo, stage); };
   const all = ticketsOf(repo.full);
+  const count = (n) => soFar(repo.full, n);
   const pick = h("select", { "aria-label": "Which tickets", onchange: (e) => { location.hash = reviewHash(repo.full, e.target.value); } },
-    h("option", { value: "", selected: !stage, text: `Needs you (${deckCards(all).length})` }),
+    h("option", { value: "", selected: !stage, text: `Needs you (${count(deckCards(all).length)})` }),
     ...COLUMNS.map(([id, label]) => [id, label, columnCards(all, id).length]).filter(([id, , n]) => n || id === stage)
-      .map(([id, label, n]) => h("option", { value: id, selected: id === stage, text: `${label} (${n})` })));
+      .map(([id, label, n]) => h("option", { value: id, selected: id === stage, text: `${label} (${count(n)})` })));
   const back = h("div", { class: "filters" }, h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), pick);
+  // a ticket that comes in while the deck is open goes behind the ones that were there
   const cards = stage ? columnCards(all, stage, state.hidden) : deckCards(all, state.hidden);
+  state.order.push(...cards.map((c) => c.key).filter((k) => !state.order.includes(k)));
+  cards.sort((a, b) => state.order.indexOf(a.key) - state.order.indexOf(b.key));
+  const place = `1 of ${count(cards.length)}`;
+  if (live && cards.length && cards[0].ticket === state.shown) {       // the card on screen stays as it is
+    $app.querySelector(".swipe .count").textContent = place;
+    const old = $app.querySelector(".filters select");
+    if (old !== document.activeElement) old.replaceWith(pick);
+    return refreshNav();
+  }
+  if (!cards.length && state.reading.has(repo.full)) return render(back, h("p", { class: "muted center", text: "Reading your tickets\u2026" }));
   if (!cards.length) {
     return render(back, h("div", { class: "deck-empty" }, h("p", { class: "big", text: stage ? "That's all of them." : "Nothing needs you." }),
       h("p", { class: "muted", text: stage ? "Cards you left for later are back when you open this again." : "Feedback, proposals and things to test show here." })));
@@ -532,7 +664,7 @@ function renderDeck(repo, stage = "") {
     if (c.kind === "go") body.push(h("p", { class: "muted", text: "A go doesn't start anything. Claude asks before it builds." }));
   }
   const el = h("article", { class: "swipe" },
-    h("div", { class: "meta" }, h("span", { class: "chip", text: kindText }), h("span", { class: "count", text: `1 of ${cards.length}` })),
+    h("div", { class: "meta" }, h("span", { class: "chip", text: kindText }), h("span", { class: "count", text: place })),
     h("h1", { text: t.title }),
     t.spokenSummary ? h("p", { class: "summary", text: t.spokenSummary }) : null,
     ...body,
@@ -553,6 +685,7 @@ function renderDeck(repo, stage = "") {
     h("button", { class: "icon", title: "Read aloud", "aria-label": "Read aloud", text: "\ud83d\udd0a", onclick: () => speak(t) }),
     h("a", { class: "button", href: ticketHash(t.repo, t.name), text: "Open" }),
     h("button", { class: "primary", text: right ? right.label.replace(/^Answered: /, "Answer: ").replace("Proposal approved", "Approve proposal") : "Open", onclick: () => go("right") })));
+  state.shown = t;
 }
 
 function swipeable(el, go) {
@@ -575,6 +708,7 @@ function swipeable(el, go) {
       setTimeout(() => go(dx > 0 ? "right" : "left"), 150);
     } else {
       el.style.transform = ""; el.dataset.lean = "";
+      if (state.late) { state.late = false; redraw(); }      // something came in while the card was held
     }
   };
   el.addEventListener("pointerup", end);
@@ -585,6 +719,7 @@ function swipeable(el, go) {
 
 function renderTicket(repo, name) {
   const t = ticketsOf(repo.full).find((x) => x.name === name);
+  if (!t && state.reading.has(repo.full) && state.reading.get(repo.full).waiting.includes(name)) return render(h("p", { class: "muted center", text: "Reading this ticket\u2026" }));
   if (!t) return render(h("p", { text: "That ticket isn't on the board any more." }), h("a", { href: projectHash(repo.full), text: `Back to ${repo.project}` }));
   const status = h("span", { class: "chip", text: nameOf(t.status) });
   const parts = [
@@ -630,6 +765,7 @@ function renderTicket(repo, name) {
   parts.push(h("h2", { text: "The change" }), arts);
   parts.push(h("h2", { text: "Conversation" }), conversation(t));
   render(h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), ...parts);
+  state.shown = t;
 }
 
 function questionBox(t, done) {
@@ -681,5 +817,6 @@ window.addEventListener("pagehide", () => { if (state.pending) state.pending.fir
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").catch(() => {});
 const snap = loadSnapshot();
 if (settings.token) state.gh = new GitHub(settings.token, { blobCache: blobs });
-if (snap && settings.token) { state.data = snap; state.offline = false; }
+// The last read isn't shown: it may be out of date. Only the projects' names are, until GitHub has said what changed.
+if (snap && settings.token) state.data = { repos: snap.repos.map((r) => ({ ...r, read: false })), tickets: [], errors: [], at: snap.at };
 if (settings.token) refresh(); else route();

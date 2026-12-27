@@ -173,11 +173,11 @@ export function wordFor(id, known) {
   return [s.word || s.id, s.id, ...s.was].find((w) => known.includes(w)) || null;
 }
 
-/** The maintainer put it aside: a note that starts with "Parked", and nothing asked or answered since. */
+/** The maintainer put it aside: a note that starts with "Parked" or "Shelved", and nothing asked or answered since. */
 function parked(entries) {
   let out = false;
   for (const [k, x] of flat(entries)) {
-    if (k === "Note" && /^parked\b/i.test(x)) out = true;
+    if (k === "Note" && /^(parked|shelved)\b/i.test(x)) out = true;
     else if (["Request", "Question", "Answer", "Q"].includes(k)) out = false;
   }
   return out;
