@@ -7,6 +7,7 @@ export const FIELDS = ["title", "status", "priority", "order", "branch", "depend
 export const KINDS = ["Q", "Question", "Answer", "Request", "Note", "Result", "Try"];
 const KIND_RE = new RegExp(`^(?:- )?(${KINDS.join("|")}): (.*)$`);
 const ENTRY_RE = /^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \u00b7 (\w+) \u00b7 (\w+)\s*$/;
+const FENCE_RE = /^(`{3,})([^`]*)$/;                       // opens a block of code: ```python Maya
 const QUESTION_RE = /^(.*?)\s*\[([^[\]]*\|[^[\]]*)\]\s*(?:pick:\s*(.*?))?\s*(\bmulti)?\s*$/;
 export const CONV_HEAD = "# Conversation";
 
@@ -58,11 +59,30 @@ export function dependsOn(head) {
 
 // ---------------------------------------------------------------- conversation
 
-/** Entries of conversation.md: [{at, who, where, lines: [[kind, text]]}]. */
+/** The index of the line that closes the block of code opened at `i`, or -1 when `i` opens none. One that isn't closed
+ *  before the next entry is no block, so a forgotten fence never hides what comes after it. As tickets.py's code_end. */
+function codeEnd(lines, i) {
+  const m = lines[i].match(FENCE_RE);
+  if (!m) return -1;
+  const close = new RegExp("^`{" + m[1].length + ",}\\s*$");
+  for (let n = i + 1; n < lines.length && !ENTRY_RE.test(lines[n]); n++) if (close.test(lines[n])) return n;
+  return -1;
+}
+
+/** Entries of conversation.md: [{at, who, where, lines: [[kind, text]], code}]. `code` is there when it has blocks of code:
+ *  [{label, text, after}], each with how many of the lines stand above it. */
 export function parseConversation(text) {
   const entries = [];
   let cur = null;
-  for (const ln of (text || "").replace(/\r\n/g, "\n").split("\n")) {
+  const all = (text || "").replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i < all.length; i++) {
+    const ln = all[i], end = codeEnd(all, i);
+    if (end > 0) {
+      const label = ln.replace(/^`+\s*\S*\s*/, "").trim();
+      if (cur) (cur.code = cur.code || []).push({ label, text: all.slice(i + 1, end).join("\n"), after: cur.lines.length });
+      i = end;
+      continue;
+    }
     const em = ln.match(ENTRY_RE);
     if (em) { cur = { at: em[1], who: em[2], where: em[3], lines: [] }; entries.push(cur); continue; }
     const km = ln.match(KIND_RE);
@@ -443,7 +463,10 @@ export function standing(t) {
   return more ? `${nameOf(t.status)}: ${more}` : nameOf(t.status);
 }
 
-/** The last entry of the conversation, without what the card shows already: {who, at, text}, or null. */
+/** The code that goes with the line on how to test it: the blocks in the last entry that has one. */
+export const codeToTry = (t) => (t.entries.findLast((e) => e.lines.some(([kind]) => kind === "Try")) || {}).code || [];
+
+/** The last entry of the conversation, without what the card shows already: {who, at, text, code}, or null. */
 export function latest(t) {
   const e = t.entries.at(-1);
   if (!e) return null;
@@ -452,7 +475,8 @@ export function latest(t) {
     || (kind === "Note" && t.status === "feedback" && !t.question && text === t.note);
   const text = e.lines.filter(([kind, x]) => !shown(kind, x))
     .map(([kind, x]) => (kind === "Q" ? x.replace(/ A: /, " ") : kind === "Question" ? parseQuestion(x).text : x)).join(" ");
-  return text ? { who: e.who, at: e.at, text } : null;
+  const code = t.status === "testing" && t.try && e.lines.some(([kind]) => kind === "Try") ? [] : e.code || [];
+  return text || code.length ? { who: e.who, at: e.at, text, code } : null;
 }
 
 // ---------------------------------------------------------------- moving a ticket by hand

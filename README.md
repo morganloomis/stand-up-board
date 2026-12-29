@@ -47,6 +47,9 @@ Addresses in a ticket's text are links. In Chrome on an Android phone, a link to
 Claude app and opens the web page when the app doesn't, and **In Chrome** beside it opens the page in the browser, for what
 works only there. Everywhere else it is a plain link, in a new tab.
 
+A block of code under a comment has a button that copies it exactly, such as **Copy Maya code**: on the review card without the code,
+and on the ticket's page with it.
+
 **Open PRs** lists the project's open pull requests. Tap one to open it on GitHub; the board never
 changes them.
 

@@ -150,6 +150,11 @@ summary { cursor: pointer; font-weight: 600; }
 .md h2, .md h3, .md h4, .md h5 { margin: 1em 0 .3em; }
 .md pre { overflow-x: auto; background: var(--bg); padding: 8px; border-radius: 8px; font-size: .85rem; }
 .md code { font-size: .9em; }
+.copies { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.copy { text-align: left; }
+.code { margin: 6px 0 10px; }
+.code pre { overflow: auto; max-height: 40vh; background: var(--bg); padding: 8px; border-radius: 8px; font-size: .85rem; margin: 6px 0 0; user-select: text; -webkit-user-select: text; tab-size: 4; }
+.offscreen { position: fixed; top: 0; left: -9999px; }
 .md { overflow-wrap: anywhere; }
 .md ul:has(> li.task) { padding-left: 1.2em; }
 .md li.task { list-style: none; margin-left: -1.2em; }

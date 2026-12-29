@@ -5,7 +5,7 @@ import { loadBoard, loadArtifacts, loadPulls, act, saveTicks, addTicket } from "
 import { parseRoute, hashOf, projectHash, ticketHash, reviewHash, newHash } from "./routes.js";
 import {
   COLUMNS, PRIORITIES, compare, deckCards, columnCards, rightSwipe, spoken, stamp,
-  openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last, asks, standing, latest,
+  openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last, asks, standing, latest, codeToTry,
   proposalQuestions, unanswered, pickedOption, dependencies, waitsFor, planTasks, goSince, underway, movesFor, moveMeans, moveTo,
 } from "./tickets.js";
 import { timeTree, readWeek, weekOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
@@ -779,7 +779,7 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
   } else if (c.kind === "proposal" && open.note) {
     body.push(h("p", { class: "muted", text: open.note }));
   } else if (c.kind === "testing" && t.try) {
-    body.push(h("p", {}, h("strong", { text: "Try: " }), ...linked(t.try)));
+    body.push(h("p", {}, h("strong", { text: "Try: " }), ...linked(t.try)), copyButtons(codeToTry(t)));
   } else if (c.kind === "attention" && t.note) {
     body.push(h("p", {}, ...linked(t.note)));
   } else if (c.kind === "go") {
@@ -792,7 +792,7 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
     body.push(h("div", { class: "latest small" },
       h("div", { class: "muted", text: [said.who === "maintainer" ? "You" : said.who === "claude" ? "Claude" : "", said.at].filter(Boolean).join(", ") }),
       h("p", {}, ...linked(said.text)),
-      said.text.length > 140 ? h("a", { href: ticketHash(t.repo, t.name), text: "More" }) : null));
+      said.text.length > 140 ? h("a", { href: ticketHash(t.repo, t.name), text: "More" }) : null, copyButtons(said.code)));
   }
   const does = right && (c.kind === "proposal" && open.left.length
     ? `approves it, with Claude's picks for the ${open.left.length === 1 ? "question" : `${open.left.length} questions`} left` : `${right.label[0].toLowerCase()}${right.label.slice(1)}`);
@@ -1002,7 +1002,7 @@ function decisions(t, done) {
     parts.push(decisionBox(t.try ? `To try: ${t.try}` : "Ready to test at the desk.", [
       ["Approve", () => perform(t, { lines: ["Answer: Approved"], fields: { status: "approved" }, expect: ["testing"], summary: "approved" })],
     ], (note) => perform(t, { lines: [`Note: ${note}`], fields: { status: "artifacts-ready" }, expect: ["testing"], summary: "notes from testing" }), done,
-    "Notes send it back to be fixed."));
+    "Notes send it back to be fixed.", t.try ? codeToTry(t) : []));
   }
   if (t.status === "artifacts-ready") {
     parts.push(decisionBox(t.go ? "You gave this your go when that didn't move a ticket yet. Go again takes it off the board."
@@ -1093,9 +1093,9 @@ function questionBox(t, done) {
   });
 }
 
-function decisionBox(text, buttons, onNote, done, noteHint = "") {
+function decisionBox(text, buttons, onNote, done, noteHint = "", code = []) {
   const note = h("textarea", { rows: 2, placeholder: "Notes" });
-  const box = h("section", { class: "decide" }, h("p", {}, ...linked(text)));
+  const box = h("section", { class: "decide" }, h("p", {}, ...linked(text)), copyButtons(code));
   const lock = (on) => box.querySelectorAll("button, textarea").forEach((b) => { b.disabled = on; });
   const run = async (fn, msg) => { lock(true); if (await fn()) { toast(msg); done(); } else lock(false); };
   box.append(...[buttons.length ? h("div", { class: "row" }, ...buttons.map(([label, fn]) => h("button", { class: "primary", text: label, onclick: () => run(fn, `${label}: saved.`) }))) : null,
@@ -1104,14 +1104,43 @@ function decisionBox(text, buttons, onNote, done, noteHint = "") {
   return box;
 }
 
+/** Put text on the clipboard, exactly as it is. False when the browser doesn't let us. */
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* refused, or there is none: the older way */ }
+  const field = h("textarea", { class: "offscreen", readonly: true });
+  field.value = text;
+  document.body.append(field);
+  field.select();
+  try { return document.execCommand("copy"); } catch { return false; } finally { field.remove(); }
+}
+
+/** A button that copies a block of code, and says on itself whether it did: the message at the bottom may hold an Undo. */
+function copyButton({ label, text }) {
+  const name = label ? `Copy ${label} code` : "Copy code";
+  const b = h("button", { class: "copy", "aria-live": "polite", text: name, onclick: async () => {
+    const ok = await copy(text);
+    b.textContent = ok ? "Copied" : "Couldn't copy: open the ticket and mark the code";
+    clearTimeout(b.timer);
+    b.timer = setTimeout(() => { b.textContent = name; }, ok ? 1500 : 6000);
+  } });
+  return b;
+}
+
+/** An entry's blocks of code that stand under its first `n` lines, each with its button. */
+const codeAfter = (e, n) => (e.code || []).filter((c) => c.after === n)
+  .map((c) => h("div", { class: "code" }, copyButton(c), h("pre", {}, h("code", { text: c.text }))));
+
+const copyButtons = (code) => (code.length ? h("div", { class: "copies" }, ...code.map(copyButton)) : null);
+
 function conversation(t) {
   if (!t.entries.length) return h("p", { class: "muted", text: "Nothing yet." });
   return h("ol", { class: "conversation" }, ...t.entries.map((e) => h("li", { class: e.who || "log" },
     h("div", { class: "when muted small", text: [e.at, e.who === "maintainer" ? "you" : e.who, e.where].filter(Boolean).join(" \u00b7 ") }),
-    ...e.lines.map(([kind, text]) => {
+    ...codeAfter(e, 0),
+    ...e.lines.flatMap(([kind, text], i) => {
       const shown = kind === "Question" ? parseQuestion(text) : null;
-      return h("p", {}, h("strong", { text: `${{ Q: "Asked", A: "Answer", Try: "To try" }[kind] || kind}: ` }),
-        ...linked(shown ? shown.text + (shown.options.length ? ` (${shown.options.join(" / ")})` : "") : text));
+      return [h("p", {}, h("strong", { text: `${{ Q: "Asked", A: "Answer", Try: "To try" }[kind] || kind}: ` }),
+        ...linked(shown ? shown.text + (shown.options.length ? ` (${shown.options.join(" / ")})` : "") : text)), ...codeAfter(e, i + 1)];
     }))));
 }
 
