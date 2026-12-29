@@ -171,7 +171,7 @@ export function proposalApproved(entries) {
   return flat(sinceMove(entries)).some(([k, x]) => k === "Answer" && x.trim().replace(/\.$/, "").toLowerCase() === "proposal approved");
 }
 
-/** The maintainer's go on a planned ticket, good until anything else is said about it. It starts nothing. */
+/** The maintainer's go on a planned ticket, good until anything else is said about it. */
 export function goGiven(entries) {
   let go = false;
   for (const [k, x] of flat(sinceMove(entries))) {
@@ -179,6 +179,20 @@ export function goGiven(entries) {
     else if (["Question", "Note", "Result"].includes(k)) go = false;
   }
   return go;
+}
+
+/** Approved, not started: the day of the maintainer's go on a ticket in progress whose build hasn't begun, else "". Notes
+ *  don't end it: the build reads them first. As tickets.py's go_since. */
+export function goSince({ word, status, planWritten, entries }) {
+  if (status !== "in-progress" || idOf(word) !== "in-progress" || !planWritten) return "";    // written so, not worked out from an OK
+  let day = "";
+  for (const { at, lines } of sinceMove(entries)) {
+    for (const [k, x] of lines) {
+      if (k === "Answer" && x.trim().replace(/\.$/, "").toLowerCase() === "go") day = at.slice(0, 10);
+      else if (["Question", "Result"].includes(k) || (k === "Note" && x.startsWith("Build started"))) day = "";
+    }
+  }
+  return day;
 }
 
 export function last(entries, kind) {
@@ -413,7 +427,7 @@ export function columnCards(tickets, status, hidden = new Set()) {
 function kindOf(t) {
   if (closed(t)) return "look";
   if (t.status === "feedback") return t.question ? "question" : "attention";
-  if (t.status === "artifacts-ready") return t.go ? "look" : "go";
+  if (t.status === "artifacts-ready") return "go";
   return WAITS.includes(t.status) ? t.status : "look";
 }
 
@@ -425,7 +439,7 @@ function cards(tickets, hidden) {
 /** The first words on a card: the ticket's column, and what it waits for there. */
 export function standing(t) {
   const more = { feedback: "waits for your answer", proposal: "waits for your OK", testing: "waits for your test",
-    "artifacts-ready": t.go ? "you gave your go" : "a go to build" }[t.status];
+    "artifacts-ready": t.go ? "you gave your go" : "a go to build", "in-progress": goSince(t) && "approved, not started" }[t.status];
   return more ? `${nameOf(t.status)}: ${more}` : nameOf(t.status);
 }
 
@@ -445,10 +459,14 @@ export function latest(t) {
 
 const IDEA_STATUSES = ["triage", "feedback", "canceled"];
 
-/** The columns a ticket can be moved to from its page, the one it is in among them: [[id, name]]. `words`: those the
+/** Claude is on it, so nobody moves it. One that only has the go can still be moved, which takes the go back. */
+export const underway = (t) => t.status === "in-progress" && !goSince(t);
+
+/** Where a ticket can be moved to from its page, where it is now among them: [[id, name]]. `words`: those the
  *  project's own kit knows. */
 export function movesFor(t, words) {
-  return COLUMNS.filter(([id]) => id === t.status || (wordFor(id, words)
+  const here = t.status === "in-progress" ? [[t.status, nameOf(t.status)]] : [];
+  return underway(t) ? here : [...here, ...COLUMNS].filter(([id]) => id === t.status || (wordFor(id, words)
     && (id !== "artifacts-ready" || t.planWritten) && (t.place !== "idea" || IDEA_STATUSES.includes(id))));
 }
 
@@ -487,7 +505,7 @@ export function rightSwipe(card, { left = 0, withPicks = APPROVES_WITH_PICKS } =
     return pick ? { lines: [`Answer: ${pick}`], label: `Answered: ${pick}` } : null;
   }
   if (card.kind === "testing") return { fields: { status: "approved" }, lines: ["Answer: Approved"], label: "Approved" };
-  if (card.kind === "go") return { lines: ["Answer: Go"], label: "Go" };
+  if (card.kind === "go") return { fields: { status: "in-progress" }, lines: ["Answer: Go"], label: "Go" };
   return null;
 }
 

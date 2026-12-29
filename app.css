@@ -12,6 +12,7 @@
 html, body { margin: 0; background: var(--bg); color: var(--text);
   font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
 a { color: var(--accent); }
+a.link { overflow-wrap: anywhere; padding: 4px 0; }
 main { overflow-wrap: break-word; padding: 12px 14px 96px; max-width: 1400px; margin: 0 auto; }
 h1 { font-size: 1.35rem; margin: .3em 0; }
 h2 { font-size: 1rem; margin: 1.2em 0 .4em; }

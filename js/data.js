@@ -1,5 +1,5 @@
 // Reading every installed repo's tickets, and writing the board's answers and approvals back.
-import { summarize, appendEntry, setFields, setTicks, parseTicket, idOf, nameOf, wordFor, nameFor, newTicket } from "./tickets.js";
+import { summarize, parseConversation, appendEntry, setFields, setTicks, parseTicket, idOf, nameOf, wordFor, nameFor, newTicket } from "./tickets.js";
 
 const MARKER = ".stand-up.yaml";
 const LIVE = /^openspec\/(changes|ideas)\/([a-z0-9][a-z0-9-]*)\/(ticket|conversation)\.md$/;
@@ -232,14 +232,20 @@ export async function saveTicks(gh, repo, ticket, branch, ticks) {
  * `expect` lists the statuses the ticket must still be in; otherwise nothing is written. A status is
  * written in the project's own word, and left alone where its kit has none for it. Returns the word the
  * ticket has now. When the fields were saved and the lines weren't, the error has that word as `saved`.
+ * `still` is given the ticket's entries as they are now, and says why nothing may be written, or "".
  */
-export async function act(gh, repo, ticket, { lines = [], fields = null, expect = null, summary }) {
+export async function act(gh, repo, ticket, { lines = [], fields = null, expect = null, still = null, summary }) {
   const base = ticket.folder;
   const msg = `${ticket.name}: ${summary} (board)`;
   let word = ticket.word;
   const check = (now) => {              // the same word as when it was read is fine: an answer since may mean more than it says
     if (expect && now !== ticket.word && !expect.includes(idOf(now))) throw new Error(`it is ${idOf(now) === "in-progress" ? "in progress" : `in ${nameOf(idOf(now))}`} now, so nothing was changed`);
   };
+  if (still) {
+    const now = await gh.file(repo.owner, repo.name, `${base}/conversation.md`, repo.branch);
+    const why = still(parseConversation(now ? now.text : ""));
+    if (why) throw new Error(why);
+  }
   if (fields && fields.status) {
     const to = wordFor(fields.status, repo.words);
     const { status, ...rest } = fields;

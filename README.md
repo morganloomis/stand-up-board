@@ -27,8 +27,9 @@ test. It lets you:
 - answer on the card itself, with a few seconds to undo. A proposal's open questions come one at a time. Answering them
   isn't the OK; swiping right is, and it takes Claude's picks for the ones you left;
 - review one column at a time, from **Review** on the column or the list above the card. On a ticket that is ready to build,
-  right gives it your go, which starts nothing: Claude asks before it builds. Where there's nothing to decide,
-  right opens the ticket;
+  right gives it your go: it leaves the board, in progress, even when its build can't start yet, and Claude asks once more
+  before it builds. Its page says when you approved it, and moving it back to Artifacts ready there takes the go back. Where
+  there's nothing to decide, right opens the ticket;
 - hear any card read aloud.
 
 The board never shows a ticket that is out of date. It asks GitHub what changed, shows the tickets that didn't at once, and
@@ -40,6 +41,10 @@ total. Tap a line for the single starts and ends, and one of those for its ticke
 project list, shows every project: a line for each one under each day.
 The two kinds are never added together, because a build can run while you talk. The kit writes the time to
 each repo's `time-log` branch (its WORKFLOW.md, "Time"); the board only reads it.
+
+Addresses in a ticket's text are links. In Chrome on an Android phone, a link to a Claude page (`claude.ai`) asks for the
+Claude app and opens the web page when the app doesn't, and **In Chrome** beside it opens the page in the browser, for what
+works only there. Everywhere else it is a plain link, in a new tab.
 
 **Open PRs** lists the project's open pull requests. Tap one to open it on GitHub; the board never
 changes them.

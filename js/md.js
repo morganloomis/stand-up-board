@@ -1,25 +1,20 @@
 // A small, safe markdown renderer for OpenSpec files: builds DOM nodes, never parses HTML.
+import { linked } from "./links.js";
+
 function inline(parent, text) {
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\([^)\s]+\))/g;
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\((?!https?:)[^)\s]+\))/gi;
   let last = 0;
   for (const m of text.matchAll(re)) {
-    if (m.index > last) parent.append(text.slice(last, m.index));
+    if (m.index > last) parent.append(...linked(text.slice(last, m.index)));
     const tok = m[0];
     if (tok.startsWith("`")) {
       const c = document.createElement("code"); c.textContent = tok.slice(1, -1); parent.append(c);
     } else if (tok.startsWith("**")) {
-      const b = document.createElement("strong"); b.textContent = tok.slice(2, -2); parent.append(b);
-    } else {
-      const lm = tok.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
-      if (/^https:\/\//.test(lm[2])) {
-        const a = document.createElement("a");
-        a.textContent = lm[1]; a.href = lm[2]; a.rel = "noopener noreferrer"; a.target = "_blank";
-        parent.append(a);
-      } else parent.append(lm[1]);
-    }
+      const b = document.createElement("strong"); b.append(...linked(tok.slice(2, -2))); parent.append(b);
+    } else parent.append(tok.slice(1, tok.indexOf("](")));               // a path in the repo, or something that isn't an address
     last = m.index + tok.length;
   }
-  if (last < text.length) parent.append(text.slice(last));
+  if (last < text.length) parent.append(...linked(text.slice(last)));
 }
 
 /** `boxes`: a Map of line number -> element, put in place of the drawn box there. Its text goes in its label. */

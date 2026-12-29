@@ -6,10 +6,11 @@ import { parseRoute, hashOf, projectHash, ticketHash, reviewHash, newHash } from
 import {
   COLUMNS, PRIORITIES, compare, deckCards, columnCards, rightSwipe, spoken, stamp,
   openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last, asks, standing, latest,
-  proposalQuestions, unanswered, pickedOption, dependencies, waitsFor, planTasks, movesFor, moveMeans, moveTo,
+  proposalQuestions, unanswered, pickedOption, dependencies, waitsFor, planTasks, goSince, underway, movesFor, moveMeans, moveTo,
 } from "./tickets.js";
 import { timeTree, readWeek, weekOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
 import { renderMarkdown } from "./md.js";
+import { linked } from "./links.js";
 
 const UNDO_MS = 5000;
 const TICK_MS = 1500;                   // ticks this close together are saved as one
@@ -637,7 +638,7 @@ function timeRow(r) {
         ? `* ${spell(r.minutes)} of the ${spell(r.span)} from start to end. The rest went to another project, or was a long pause on a question.`
         : `* ${spell(r.minutes)} of the ${spell(r.span)} from start to end. The rest was waiting on you.` }) : null,
       tickets.length ? h("p", {}, tickets.length > 1 ? "Tickets: " : "Ticket: ", ...tickets.flatMap((t, i) => [i ? ", " : "", known(t) ? h("a", { href: ticketHash(r.repo.full, t), text: t }) : t])) : null,
-      r.note ? h("p", { text: r.note }) : null,
+      r.note ? h("p", {}, ...linked(r.note)) : null,
       h("p", { class: "muted", text: [where, r.repo.full].filter(Boolean).join(" \u00b7 ") })));
   box.addEventListener("toggle", () => { box.open ? state.opened.add(id) : state.opened.delete(id); });
   return box;
@@ -669,14 +670,14 @@ function applyLocal(t, lines, fields, word) {
   t.result = last(t.entries, "Result");
   t.note = last(t.entries, "Note");
   t.word = word;
-  t.status = fields && fields.status ? fields.status : statusOf(t);
+  t.status = statusOf(t);
 }
 
-async function perform(t, { lines, fields = null, expect = null, summary }) {
+async function perform(t, { lines, fields = null, expect = null, still = null, summary }) {
   if (state.offline) { toast("Offline: nothing was changed."); return false; }
   try {
     let word;
-    try { word = await act(state.gh, repoOf(t), t, { lines, fields, expect, summary }); } catch (e) {
+    try { word = await act(state.gh, repoOf(t), t, { lines, fields, expect, still, summary }); } catch (e) {
       if (!e.saved) throw e;
       word = e.saved;                                      // the status is saved, its line in the conversation isn't
       const note = lines;
@@ -774,11 +775,11 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
   } else if (c.kind === "proposal" && open.note) {
     body.push(h("p", { class: "muted", text: open.note }));
   } else if (c.kind === "testing" && t.try) {
-    body.push(h("p", {}, h("strong", { text: "Try: " }), t.try));
+    body.push(h("p", {}, h("strong", { text: "Try: " }), ...linked(t.try)));
   } else if (c.kind === "attention" && t.note) {
-    body.push(h("p", { text: t.note }));
+    body.push(h("p", {}, ...linked(t.note)));
   } else if (c.kind === "go") {
-    body.push(h("p", { class: "muted", text: "A go doesn't start anything. Claude asks before it builds." }));
+    body.push(h("p", { class: "muted", text: "Your go takes it off the board, as approved. Claude asks once more before it builds." }));
   }
   const waits = waitsFor(t, all, state.reading.has(repo.full));
   if (waits) body.unshift(h("p", { class: "muted small", text: `Waits for: ${waits}` }));
@@ -786,7 +787,7 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
   if (said) {
     body.push(h("div", { class: "latest small" },
       h("div", { class: "muted", text: [said.who === "maintainer" ? "You" : said.who === "claude" ? "Claude" : "", said.at].filter(Boolean).join(", ") }),
-      h("p", { text: said.text }),
+      h("p", {}, ...linked(said.text)),
       said.text.length > 140 ? h("a", { href: ticketHash(t.repo, t.name), text: "More" }) : null));
   }
   const does = right && (c.kind === "proposal" && open.left.length
@@ -794,7 +795,7 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
   const el = h("article", { class: "swipe" },
     h("div", { class: "meta" }, h("span", { class: `standing ${t.status}`, text: standing(t) }), h("span", { class: "count", text: place })),
     h("h1", { text: t.title }),
-    t.spokenSummary ? h("p", { class: "summary", text: t.spokenSummary }) : null,
+    t.spokenSummary ? h("p", { class: "summary" }, ...linked(t.spokenSummary)) : null,
     ...body,
     h("div", { class: "hint muted small", text: right ? `Swipe right: ${does}. Left: later.` : "Swipe right to open it. Left: later." }));
   const go = (dir) => {
@@ -898,7 +899,7 @@ function drawTasks(e) {
   }));
   e.drawn = tasks;
   const theirs = tasks.some((x) => x.maintainer);
-  const says = e.t.status === "in-progress" ? "Claude is on it, so nothing can be ticked now." : theirs && !lock ? "You can tick your own checks, the ones marked Maintainer. Claude ticks the others." : "";
+  const says = goSince(e.t) ? "It is approved to build, so nothing can be ticked until it comes back." : e.t.status === "in-progress" ? "Claude is on it, so nothing can be ticked now." : theirs && !lock ? "You can tick your own checks, the ones marked Maintainer. Claude ticks the others." : "";
   e.host.replaceChildren(...[
     e.branch ? h("p", { class: "muted small" }, "From the branch ", h("strong", { text: e.branch }), ", not merged yet.") : null,
     says ? h("p", { class: "muted small", text: says }) : null, renderMarkdown(e.text, e.boxes)].filter(Boolean));
@@ -952,7 +953,7 @@ function renderTicket(repo, name) {
       h("button", { class: "icon", title: "Read aloud", "aria-label": "Read aloud", text: "\ud83d\udd0a", onclick: () => speak(t) })),
     moveBox,
     h("h1", { text: t.title }),
-    t.spokenSummary ? h("p", { class: "summary", text: t.spokenSummary }) : null,
+    t.spokenSummary ? h("p", { class: "summary" }, ...linked(t.spokenSummary)) : null,
   ];
   if (t.dependsOn.length) parts.push(needsList(repo, t));
 
@@ -995,11 +996,17 @@ function decisions(t, done) {
     "Notes send it back to be fixed."));
   }
   if (t.status === "artifacts-ready") {
-    parts.push(decisionBox(t.go ? "You gave this your go. Claude asks before it builds." : "Planned and ready to build. A go doesn't start anything: Claude asks before it builds.",
-      t.go ? [] : [["Go", () => perform(t, { lines: ["Answer: Go"], expect: ["artifacts-ready"], summary: "go" })]],
+    parts.push(decisionBox(t.go ? "You gave this your go when that didn't move a ticket yet. Go again takes it off the board."
+      : "Planned and ready to build. Your go takes it off the board, as approved. Claude asks once more before it builds.",
+      [["Go", () => perform(t, { lines: ["Answer: Go"], fields: { status: "in-progress" }, expect: ["artifacts-ready"], summary: "go" })]],
       (note) => perform(t, { lines: [`Note: ${note}`], expect: ["artifacts-ready"], summary: "notes on the plan" }), done, t.go ? "Notes take the go back." : ""));
   }
-  if (t.status === "in-progress") parts.push(h("p", { class: "muted", text: "Claude is on it: its plan is being written, or it is being built. It comes back in Artifacts ready, Feedback or Testing." }));
+  const since = goSince(t);
+  if (since) {
+    parts.push(decisionBox(`You approved this build on ${dayName(new Date(`${since}T12:00`))}. It hasn't started: Claude asks once more before it builds.`, [],
+      (note) => perform(t, { lines: [`Note: ${note}`], expect: ["in-progress"], summary: "notes on the plan" }), done,
+      "Claude reads your notes before it builds. To take your go back, move it to Artifacts ready."));
+  } else if (t.status === "in-progress") parts.push(h("p", { class: "muted", text: "Claude is on it: its plan is being written, or it is being built. It comes back in Artifacts ready, Feedback or Testing." }));
   if (t.status === "approved" && !t.archived) parts.push(h("p", { class: "muted", text: "Approved. The next Claude session archives it." }));
   return parts;
 }
@@ -1009,8 +1016,8 @@ function decisions(t, done) {
 function statusPicker(repo, t, slot, done) {
   if (t.archived) return h("span", { class: "chip", text: nameOf(t.status) });
   const to = state.moving.get(id(t)) || t.status;
-  const options = t.status === "in-progress" ? [["in-progress", nameOf("in-progress")]] : movesFor(t, repo.words);
-  const pick = h("select", { class: "status", "aria-label": "Status", disabled: state.offline || t.status === "in-progress" || state.moving.has(id(t)), onchange: () => open(pick.value) },
+  const options = movesFor(t, repo.words);
+  const pick = h("select", { class: "status", "aria-label": "Status", disabled: state.offline || underway(t) || state.moving.has(id(t)), onchange: () => open(pick.value) },
     ...options.map(([v, label]) => h("option", { value: v, text: label, selected: v === to })));
   const close = () => { pick.value = t.status; slot.replaceChildren(); };
   const open = (status) => {
@@ -1030,7 +1037,8 @@ function move(repo, t, status, why, done) {
   state.moving.set(id(t), status);
   done();
   later(t.repo, `Moved to ${nameOf(status)}: ${t.title}`, async () => {
-    const ok = await perform(t, { ...moveTo(t, status, why), expect: [from], summary: `moved to ${nameOf(status)}` });
+    const still = from === "in-progress" ? (entries) => (goSince({ ...t, entries }) ? "" : "its build has started, so nothing was changed") : null;
+    const ok = await perform(t, { ...moveTo(t, status, why), expect: [from], still, summary: `moved to ${nameOf(status)}` });
     state.moving.delete(id(t));
     done();
     return ok;
@@ -1050,7 +1058,7 @@ function needsList(repo, t) {
 /** A question with a button for each answer it suggests, Claude's pick marked, and a box for other words. */
 function answerBox(q, send, { heading = "" } = {}) {
   const picked = pickedOption(q);
-  const box = h("section", { class: "decide" }, heading ? h("p", { class: "muted small", text: heading }) : null, h("p", { class: "question", text: q.text }));
+  const box = h("section", { class: "decide" }, heading ? h("p", { class: "muted small", text: heading }) : null, h("p", { class: "question" }, ...linked(q.text)));
   const say = (answer) => { if (answer.trim()) send(answer.trim(), box); };
   if (q.options.length && !q.multi) {
     box.append(h("div", { class: "answers" }, ...q.options.map((o) => h("button", { class: o === picked ? "primary" : "", onclick: () => say(o), text: o === picked ? `${o}\u00a0\u2605` : o }))));
@@ -1078,7 +1086,7 @@ function questionBox(t, done) {
 
 function decisionBox(text, buttons, onNote, done, noteHint = "") {
   const note = h("textarea", { rows: 2, placeholder: "Notes" });
-  const box = h("section", { class: "decide" }, h("p", { text }));
+  const box = h("section", { class: "decide" }, h("p", {}, ...linked(text)));
   const lock = (on) => box.querySelectorAll("button, textarea").forEach((b) => { b.disabled = on; });
   const run = async (fn, msg) => { lock(true); if (await fn()) { toast(msg); done(); } else lock(false); };
   box.append(...[buttons.length ? h("div", { class: "row" }, ...buttons.map(([label, fn]) => h("button", { class: "primary", text: label, onclick: () => run(fn, `${label}: saved.`) }))) : null,
@@ -1094,7 +1102,7 @@ function conversation(t) {
     ...e.lines.map(([kind, text]) => {
       const shown = kind === "Question" ? parseQuestion(text) : null;
       return h("p", {}, h("strong", { text: `${{ Q: "Asked", A: "Answer", Try: "To try" }[kind] || kind}: ` }),
-        shown ? shown.text + (shown.options.length ? ` (${shown.options.join(" / ")})` : "") : text);
+        ...linked(shown ? shown.text + (shown.options.length ? ` (${shown.options.join(" / ")})` : "") : text));
     }))));
 }
 
