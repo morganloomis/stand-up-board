@@ -18,7 +18,7 @@ const $app = document.getElementById("app");
 const TOKENS = "https://github.com/settings/personal-access-tokens";
 const state = {
   gh: null, data: null, offline: false, loading: false, priority: "", hidden: new Set(), pending: null,
-  route: { screen: "projects" }, deck: "", dragging: false, pulls: new Map(), acted: new Map(), problem: "",
+  route: { screen: "projects" }, deck: "", paused: "", dragging: false, pulls: new Map(), acted: new Map(), problem: "",
   time: new Map(), week: null, opened: new Set(),
   // while GitHub is read: per project {done, files (null until its list is in), waiting}; and what to draw, and when
   reading: new Map(), drawing: null, drew: 0, due: false, late: false, shown: null, top: "",
@@ -302,6 +302,8 @@ function route() {
   if (state.gh && r.repo) state.gh.queue.first = r.repo;
   sendTicks((e) => e.t.repo !== r.repo || e.t.name !== r.ticket);
   if (state.pending && (r.screen !== "project" || r.repo !== state.pending.repo)) state.pending.fire();
+  if (r.ticket && r.repo === was.repo) state.paused = state.deck || state.paused;      // opened from a review: it keeps its place
+  else if (r.tab !== "review") state.paused = "";
   if (r.tab !== "review" || r.ticket) state.deck = "";
   if (r.screen === "settings") return was.screen === "settings" && $app.querySelector("#token") ? refreshNav() : renderSettings();
   const again = h("div", { class: "center" }, h("button", { class: "primary", text: "Try again", onclick: () => refresh() }));
@@ -714,8 +716,9 @@ function later(repo, label, run, undo) {
 /** Every ticket that needs the maintainer, or with `stage` every ticket in that one column. */
 function renderDeck(repo, stage = "", { live = false } = {}) {
   const deck = `${repo.full}/${stage}`;
-  if (state.deck !== deck) { state.hidden = new Set(); state.top = ""; }   // a left swipe lasts until the deck is opened again
+  if (state.deck !== deck && state.paused !== deck) { state.hidden = new Set(); state.top = ""; }   // a left swipe lasts until the deck is opened again
   state.deck = deck;
+  state.paused = "";
   const again = () => { if (state.deck === deck) renderDeck(repo, stage); };
   const all = ticketsOf(repo.full);
   const count = (n) => soFar(repo.full, n);
@@ -725,7 +728,8 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
       .map(([id, label, n]) => h("option", { value: id, selected: id === stage, text: `${label} (${count(n)})` })));
   const back = h("div", { class: "filters" }, h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), pick);
   // a ticket that comes in while the deck is open goes behind the card on screen, whatever its place
-  const cards = stage ? columnCards(all, stage, state.hidden) : deckCards(all, state.hidden);
+  const settled = all.filter((t) => !state.moving.has(id(t)));       // one that is moving away has its Undo first
+  const cards = stage ? columnCards(settled, stage, state.hidden) : deckCards(settled, state.hidden);
   cards.sort((a, b) => (b.key === state.top) - (a.key === state.top));
   state.top = cards.length ? cards[0].key : "";
   const place = `1 of ${count(cards.length)}`;
@@ -945,7 +949,11 @@ function renderTicket(repo, name) {
   const t = ticketsOf(repo.full).find((x) => x.name === name);
   if (!t && state.reading.has(repo.full) && state.reading.get(repo.full).waiting.includes(name)) return render(h("p", { class: "muted center", text: "Reading this ticket\u2026" }));
   if (!t) return render(h("p", { text: "That ticket isn't on the board any more." }), h("a", { href: projectHash(repo.full), text: `Back to ${repo.project}` }));
-  const done = () => { if (state.route.repo === repo.full && state.route.ticket === name) renderTicket(repo, name); };
+  const done = () => {
+    if (state.route.repo !== repo.full) return;
+    if (state.route.ticket === name) renderTicket(repo, name);
+    else if (state.deck) renderDeck(repo, state.route.stage, { live: true });         // back in its review before it was saved
+  };
   const moveBox = h("div");
   const moving = state.moving.get(id(t));
   const parts = [
@@ -972,7 +980,8 @@ function renderTicket(repo, name) {
   } else arts.replaceChildren(h("p", { class: "muted", text: "An idea: no proposal yet." }));
   parts.push(h("h2", { text: "The change" }), arts);
   parts.push(h("h2", { text: "Conversation" }), conversation(t));
-  render(h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), ...parts);
+  const stage = state.paused.slice(repo.full.length + 1);
+  render(state.paused ? h("a", { href: reviewHash(repo.full, stage), class: "back", text: "\u2190 Review" }) : h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), ...parts);
   state.shown = t;
 }
 

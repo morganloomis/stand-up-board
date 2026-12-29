@@ -23,7 +23,8 @@ test. It lets you:
 - approve a ticket you've tested, or send notes back;
 - swipe through everything in the project that needs you in **Review**: first Feedback, then Proposal, then Testing, the
   same tickets as in those columns. Right approves or takes Claude's pick, left puts it off until you next open the
-  deck. Each card starts with its column and what it waits for, and ends with the latest entry of the conversation;
+  deck. Open a ticket from its card and go back, and you are on the same card, or on the next when you dealt with it there.
+  Each card starts with its column and what it waits for, and ends with the latest entry of the conversation;
 - answer on the card itself, with a few seconds to undo. A proposal's open questions come one at a time. Answering them
   isn't the OK; swiping right is, and it takes Claude's picks for the ones you left;
 - review one column at a time, from **Review** on the column or the list above the card. On a ticket that is ready to build,
