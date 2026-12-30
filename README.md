@@ -42,6 +42,8 @@ What you tap is saved at once as a commit marked `[skip ci]`, so GitHub runs not
 **Timesheet** shows the project's time for a week from Sunday, one line for each day with its conversation total and its machine
 total. Tap a line for the single starts and ends, and one of those for its ticket and note. **Whole week**, on the
 project list, shows every project: a line for each one under each day.
+A past day that isn't in the log has a line too: **Not logged yet**, or **Logged until 6:35 PM** beside its totals when only part of it is in.
+Calls and chats come in overnight, so yesterday counts from 6 AM.
 The two kinds are never added together, because a build can run while you talk. The kit writes the time to
 each repo's `time-log` branch (its WORKFLOW.md, "Time"); the board only reads it.
 

@@ -34,7 +34,7 @@ export const drafts = {
 
 const KEEP_WEEKS = 4;
 
-/** The weeks of time read last: {repo: {swept, weeks: {its first day: {at, rows}}}}, a few for each project. */
+/** The weeks of time read last: {repo: {swept, weeks: {its first day: {at, rows, log}}}}, a few for each project. */
 export function saveTime(all) {
   const out = {};
   for (const [repo, e] of all) {

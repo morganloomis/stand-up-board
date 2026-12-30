@@ -3,6 +3,7 @@ const BRANCH = "time-log";
 const FILE = /^time\/\d{4}-\d{2}\/(\d{4}-\d{2}-\d{2})-(?:pc|cloud|app|hand)(?:-[\w-]+)?\.csv$/;
 const SWEEPS = "time/sweeps.csv";
 export const KINDS = ["conversation", "machine"];
+const NIGHT_ENDS = 6;        // the hour by which the night has logged yesterday; the kit's timelog.py has the same
 
 const day = (d, n = 0) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
 /** 2026-12-25 in the device's own calendar. */
@@ -48,11 +49,30 @@ export function weekFiles(tree, sunday) {
 
 export const timeTree = (gh, repo) => gh.tree(repo.owner, repo.name, BRANCH);
 
-/** One repo's week by the device's clock: {rows, swept, bad}. `swept` is when the app's time was last logged. */
+/** What the app's log says about a week: {first, done, open}. `first` is the project's first logged day, `open` the days
+ *  that were logged while they were still going, with the time. */
+function weekLog(sweeps, sunday) {
+  const from = dayKey(sunday), to = dayKey(day(sunday, 6)), own = sweeps.filter((s) => s.day >= from && s.day <= to);
+  return {
+    first: sweeps.map((s) => s.day).sort()[0] || "",
+    done: own.filter((s) => s.state === "done").map((s) => s.day),
+    open: Object.fromEntries(own.filter((s) => s.state !== "done").map((s) => [s.day, s.at])),
+  };
+}
+
+/** The week's days up to yesterday that weren't logged in full, as {day: when it was logged in part, or ""}. */
+export function notLogged(log, sunday, now = new Date()) {
+  if (!log || !log.first) return {};
+  const last = dayKey(day(now, now.getHours() < NIGHT_ENDS ? -2 : -1));
+  const days = Array.from({ length: 7 }, (_, i) => dayKey(day(sunday, i)));
+  return Object.fromEntries(days.filter((d) => d >= log.first && d <= last && !log.done.includes(d)).map((d) => [d, log.open[d] || ""]));
+}
+
+/** One repo's week by the device's clock: {rows, swept, log, bad}. `swept` is when the app's time was last logged. */
 export async function readWeek(gh, repo, tree, sunday) {
   const text = (e) => gh.blob(repo.owner, repo.name, e.sha);
-  const sweeps = tree.find((e) => e.path === SWEEPS);
-  const [log, ...files] = await Promise.all([sweeps ? text(sweeps) : "", ...weekFiles(tree, sunday).map(text)]);
+  const last = tree.find((e) => e.path === SWEEPS);
+  const [log, ...files] = await Promise.all([last ? text(last) : "", ...weekFiles(tree, sunday).map(text)]);
   const by = new Map();
   let bad = 0;
   for (const f of files) {
@@ -65,15 +85,16 @@ export async function readWeek(gh, repo, tree, sunday) {
   }
   const next = day(sunday, 7);
   const rows = [...by.values()].filter((r) => { const s = new Date(r.start); return s >= sunday && s < next; });
-  const swept = parseCsv(log).map((s) => s.at).filter((at) => !isNaN(new Date(at))).sort((a, b) => new Date(a) - new Date(b)).pop() || "";
-  return { rows, swept, bad };
+  const sweeps = parseCsv(log);
+  const swept = sweeps.map((s) => s.at).filter((at) => !isNaN(new Date(at))).sort((a, b) => new Date(a) - new Date(b)).pop() || "";
+  return { rows, swept, log: weekLog(sweeps, sunday), bad };
 }
 
 export const total = (rows, kind) => rows.reduce((n, r) => n + (r.kind === kind ? r.minutes : 0), 0);
 
-/** [{key, date, rows}] with the latest day first and each day's rows in order. */
-export function byDay(rows) {
-  const days = new Map();
+/** [{key, date, rows}] with the latest day first and each day's rows in order. `also` names days to have without rows too. */
+export function byDay(rows, also = []) {
+  const days = new Map(also.map((key) => [key, { key, date: new Date(`${key}T00:00`), rows: [] }]));
   for (const r of [...rows].sort((a, b) => new Date(a.start) - new Date(b.start) || a.kind.localeCompare(b.kind))) {
     const date = day(new Date(r.start)), key = dayKey(date);
     if (!days.has(key)) days.set(key, { key, date, rows: [] });

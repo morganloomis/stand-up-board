@@ -8,7 +8,7 @@ import {
   openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last, asks, standing, latest, codeToTry,
   proposalQuestions, unanswered, pickedOption, dependencies, waitsFor, planTasks, goSince, underway, movesFor, moveMeans, moveTo,
 } from "./tickets.js";
-import { timeTree, readWeek, weekOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
+import { timeTree, readWeek, notLogged, weekOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
 import { renderMarkdown } from "./md.js";
 import { linked } from "./links.js";
 
@@ -565,7 +565,7 @@ async function readTime(repo, sunday) {
     if (!fresh || !e.tree) { e.tree = await timeTree(gh, repo); e.at = Date.now(); }
     const got = await readWeek(gh, repo, e.tree, sunday);
     Object.assign(e, { swept: got.swept, problem: "" });
-    e.weeks[key] = { at: Date.now(), rows: got.rows, bad: got.bad };
+    e.weeks[key] = { at: Date.now(), rows: got.rows, log: got.log, bad: got.bad };
     if (state.time.get(repo.full) === e) { saveTime(state.time); blobs.save(); }
   } catch (x) {
     Object.assign(e, { at: Date.now(), tree: null, problem: x.message });
@@ -591,6 +591,8 @@ function timesheet(repos, whole) {
   const move = (n) => { state.week = addDays(sunday, n); route(); };
   const title = `${sunday.toLocaleDateString([], { day: "numeric", month: "short" })} to ${saturday.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`;
   const isNow = +sunday === +now;
+  const missing = parts.flatMap(({ repo, e }) => Object.entries(notLogged((e.weeks[key] || {}).log, sunday)).map(([d, at]) => ({ repo, day: d, at })));
+  const days = byDay(rows, missing.map((m) => m.day));
   render(
     h("h1", { text: whole ? "Whole week" : "Timesheet" }),
     h("div", { class: "week" },
@@ -598,15 +600,26 @@ function timesheet(repos, whole) {
       h("div", { class: "which" }, h("strong", { text: isNow ? "This week" : title }), isNow ? h("span", { class: "muted small", text: title }) : h("button", { class: "link", text: "This week", onclick: () => { state.week = now; route(); } })),
       h("button", { class: "icon", "aria-label": "Later week", text: "\u203a", disabled: isNow, onclick: () => move(7) })),
     rows.length ? h("p", { class: "totals" }, ...totals(rows)) : null,
-    rows.length ? h("div", { class: whole ? "sheet whole" : "sheet" },
+    days.length ? h("div", { class: whole ? "sheet whole" : "sheet" },
       h("div", { class: "sums3 head muted small", "aria-hidden": "true" }, ...[whole ? "Project" : "Day", "Conversation", "Machine"].map((t) => h("span", { text: t }))),
-      ...byDay(rows).map((d) => h("section", { class: "day" },
+      ...days.map((d) => h("section", { class: "day" },
         whole ? h("h2", {}, h("span", { text: dayName(d.date) }), h("span", { class: "small sums" }, ...totals(d.rows, true))) : null,
-        ...byProject(d.rows).map((p) => timeLine(p, d, whole ? p.repo.project : dayName(d.date))))))
+        ...byProject(d.rows).map((p) => timeLine(p, d, whole ? p.repo.project : dayName(d.date))),
+        gap(missing.filter((m) => m.day === d.key), d, whole))))
       : h("p", { class: "muted center", text: reading.length ? "Reading the time log\u2026" : failed.length ? "The time log couldn't be read." : `No time logged ${isNow ? "yet this week" : "in this week"}.` }),
     rows.length && reading.length ? h("p", { class: "muted small", text: "Still reading\u2026" }) : null,
     ...notes(parts, failed, bad, key),
   );
+}
+
+/** The line under a day that the app's log hasn't got in full: when it stopped, or which projects it is about. */
+function gap(missing, d, whole) {
+  if (!missing.length) return null;
+  const at = missing[0].at, stopped = at && !isNaN(new Date(at));
+  const upTo = stopped && dayKey(new Date(at)) === d.key ? clock(at) : stopped ? `${dayName(new Date(at))}, ${clock(at)}` : "";
+  const text = whole ? `Not logged in full: ${missing.map((m) => m.repo.project).sort((a, b) => a.localeCompare(b)).join(", ")}`
+    : upTo ? `Logged until ${upTo}` : "Not logged yet";
+  return h("p", { class: "gap small" }, !whole && !d.rows.length ? h("span", { class: "name", text: dayName(d.date) }) : null, h("span", { class: "warn", text }));
 }
 
 /** The two totals side by side. They can overlap, so they are never added together. */
@@ -656,8 +669,8 @@ function notes(parts, failed, bad, key) {
   if (bad) out.push(h("p", { class: "muted small", text: "Part of the time log couldn't be read." }));
   const swept = parts.map(({ e }) => e.swept).filter(Boolean).sort((a, b) => new Date(a) - new Date(b))[0];
   out.push(h("p", { class: "muted small", text: swept
-    ? `App calls and tasks were last logged ${dayName(new Date(swept))} at ${clock(swept)}. Later ones come in when a stand-up ends.`
-    : "App calls and tasks haven't been logged yet. They come in when a stand-up ends." }));
+    ? `App calls and tasks were last logged ${dayName(new Date(swept))} at ${clock(swept)}. Later ones come in overnight.`
+    : "App calls and tasks haven't been logged yet. They come in overnight." }));
   return out;
 }
 
