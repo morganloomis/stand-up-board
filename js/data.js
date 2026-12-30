@@ -6,6 +6,9 @@ const LIVE = /^openspec\/(changes|ideas)\/([a-z0-9][a-z0-9-]*)\/(ticket|conversa
 const ARCHIVED = /^openspec\/changes\/archive\/((\d{4}-\d{2}-\d{2})-([a-z0-9-]+))\/(ticket|conversation)\.md$/;
 const ARTIFACTS = ["proposal.md", "design.md", "tasks.md"];
 export const KEEP_ARCHIVED = 8;
+/** Ends the first line of every commit from the board, which holds only ticket files. The mark keeps GitHub from running a check for each tap;
+ *  the next push without it checks every ticket. */
+const BOARD = "(board) [skip ci]";
 
 /** What a project's marker says: its name, and the status words its kit knows (null: a kit from before it said). */
 export function readMarker(text) {
@@ -193,7 +196,7 @@ export async function addTicket(gh, repo, draft, onName = nothing) {
     const begun = mine && files.has(`openspec/ideas/${mine}/conversation.md`) && !files.has(`openspec/ideas/${mine}/ticket.md`);
     const taken = new Set([...files.keys()].map((p) => (p.match(FOLDER) || [])[1]).filter((x) => x && !(begun && x === mine)));
     const name = begun ? mine : nameFor(draft.title, taken);
-    const folder = `openspec/ideas/${name}`, msg = `${name}: new ticket (board)`;
+    const folder = `openspec/ideas/${name}`, msg = `${name}: new ticket ${BOARD}`;
     const text = newTicket(draft, word);
     const write = (path, body) => gh.put(repo.owner, repo.name, `${folder}/${path}`, repo.branch, body, files.get(`${folder}/${path}`) || null, msg);
     try {
@@ -217,7 +220,7 @@ export async function saveTicks(gh, repo, ticket, branch, ticks) {
     const count = (n, verb) => (n ? `${verb} ${n} task${n === 1 ? "" : "s"}` : "");
     const what = [count(of(true).length, "ticked"), count(of(false).length, "unticked")].filter(Boolean).join(", ");
     const list = got.set.map((task) => `- [${ticks.get(task) ? "x" : " "}] ${task.length > 200 ? `${task.slice(0, 200)}\u2026` : task}`);
-    return `${ticket.name}: ${what} (board)\n\n${list.join("\n")}`;
+    return `${ticket.name}: ${what} ${BOARD}\n\n${list.join("\n")}`;
   };
   await gh.update(repo.owner, repo.name, `${ticket.folder}/tasks.md`, branch || repo.branch, (text) => {
     if (text == null) throw new Error("the task list is gone");
@@ -236,7 +239,7 @@ export async function saveTicks(gh, repo, ticket, branch, ticks) {
  */
 export async function act(gh, repo, ticket, { lines = [], fields = null, expect = null, still = null, summary }) {
   const base = ticket.folder;
-  const msg = `${ticket.name}: ${summary} (board)`;
+  const msg = `${ticket.name}: ${summary} ${BOARD}`;
   let word = ticket.word;
   const check = (now) => {              // the same word as when it was read is fine: an answer since may mean more than it says
     if (expect && now !== ticket.word && !expect.includes(idOf(now))) throw new Error(`it is ${idOf(now) === "in-progress" ? "in progress" : `in ${nameOf(idOf(now))}`} now, so nothing was changed`);

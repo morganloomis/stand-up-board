@@ -37,6 +37,8 @@ The board never shows a ticket that is out of date. It asks GitHub what changed,
 each of the others as it is read, eight files at a time. A bar under the tabs shows how far it is, and until it is
 done the counts say "so far". With no connection it shows everything as last read, with a line that says so.
 
+What you tap is saved at once as a commit marked `[skip ci]`, so GitHub runs nothing for it. The next push without the mark checks every ticket.
+
 **Timesheet** shows the project's time for a week from Sunday, one line for each day with its conversation total and its machine
 total. Tap a line for the single starts and ends, and one of those for its ticket and note. **Whole week**, on the
 project list, shows every project: a line for each one under each day.
