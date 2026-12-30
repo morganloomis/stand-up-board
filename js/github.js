@@ -150,6 +150,28 @@ export class GitHub {
   }
 
   /**
+   * Delete files, all of them in one commit on `branch`, or none. `which(files)` is given every file there is on it now, [{path, sha, type}],
+   * and says which ones go; it throws when they may not. If someone wrote first, look again and try once more; then give up.
+   */
+  async remove(owner, repo, branch, which, message) {
+    const at = `/repos/${owner}/${repo}/git`;
+    for (let attempt = 0; ; attempt++) {
+      const head = (await this.request(`${at}/ref/heads/${encodePath(branch)}`)).object.sha;
+      const commit = await this.request(`${at}/commits/${head}`);
+      const all = await this.request(`${at}/trees/${commit.tree.sha}?recursive=1`);
+      if (all.truncated) throw new Error("the project's files can't all be read");
+      const paths = which(all.tree);
+      const tree = await this.request(`${at}/trees`, { method: "POST", body: { base_tree: commit.tree.sha, tree: paths.map((path) => ({ path, mode: "100644", type: "blob", sha: null })) } });
+      const made = await this.request(`${at}/commits`, { method: "POST", body: { message, tree: tree.sha, parents: [head] } });
+      try {
+        return await this.request(`${at}/refs/heads/${encodePath(branch)}`, { method: "PATCH", body: { sha: made.sha, force: false } });
+      } catch (e) {
+        if (attempt || !(e.status === 409 || e.status === 422)) throw e;
+      }
+    }
+  }
+
+  /**
    * Change one file: read it, apply change(text) -> text, write it with the SHA just read.
    * `message` may be a function, for one that depends on what was changed. If someone wrote first (409), read again and retry once; then give up.
    */

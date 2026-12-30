@@ -1,12 +1,13 @@
 // The stand-up board: choose a project, then its tickets, review deck, answers, timesheet and open pull requests.
 import { GitHub } from "./github.js";
 import { settings, drafts, saveSnapshot, loadSnapshot, saveTime, loadTime, BlobCache } from "./store.js";
-import { loadBoard, loadArtifacts, loadPulls, act, saveTicks, addTicket } from "./data.js";
+import { loadBoard, loadArtifacts, loadPulls, act, saveTicks, addTicket, removeOwn } from "./data.js";
 import { parseRoute, hashOf, projectHash, ticketHash, reviewHash, newHash } from "./routes.js";
 import {
   COLUMNS, PRIORITIES, compare, deckCards, columnCards, rightSwipe, spoken, stamp,
   openQuestion, parseQuestion, proposalApproved, goGiven, statusOf, nameOf, closed, last, asks, standing, latest, codeToTry,
   proposalQuestions, unanswered, pickedOption, dependencies, waitsFor, planTasks, goSince, underway, movesFor, moveMeans, moveTo,
+  wordFor, lastNote, toDo, backTo, doneWith, doneMeans,
 } from "./tickets.js";
 import { timeTree, readWeek, notLogged, weekOf, addDays, dayKey, byDay, byProject, total, spell, KINDS } from "./time.js";
 import { renderMarkdown } from "./md.js";
@@ -25,7 +26,8 @@ const state = {
   // a proposal's questions: the ones answered on its card that aren't written yet, and the files asked for
   given: new Map(), asked: new Map(),
   ticks: new Map(),                     // task lists that were on screen, with the ticks that aren't saved yet
-  moving: new Map(),                    // tickets whose move by hand still has its Undo: the status they go to
+  moving: new Map(),                    // tickets whose move by hand, or Done, still has its Undo: the status they go to, or "gone"
+  gone: new Map(),                      // tickets deleted here, and when: a read that began before that doesn't bring them back
   adding: new Set(),                    // projects a new ticket is being saved to
   unfolded: { of: "", names: new Set() },          // the files that are open on a ticket's page
 };
@@ -121,6 +123,7 @@ async function refresh({ quiet = false } = {}) {
   const last = loadSnapshot();
   // something saved here while it was being read is newer than what was read
   const ours = (t) => (state.acted.get(id(t)) || 0) >= began;
+  const gone = (t) => (state.gone.get(id(t)) || 0) >= began;
   state.reading = new Map([first, ...(state.data ? state.data.repos : []).map((r) => r.full)].filter(Boolean).map((full) => [full, { done: 0, files: null, waiting: [] }]));
   if (!quiet || !state.data) route();
   try {
@@ -139,7 +142,7 @@ async function refresh({ quiet = false } = {}) {
         state.reading.set(repo.full, { done: 0, files, waiting: waiting.map((f) => f.name) });
         const mine = ticketsOf(repo.full).filter(ours);
         const kept = new Set(mine.map(id));
-        data().tickets = [...data().tickets.filter((t) => t.repo !== repo.full), ...mine, ...tickets.filter((t) => !kept.has(id(t)))];
+        data().tickets = [...data().tickets.filter((t) => t.repo !== repo.full), ...mine, ...tickets.filter((t) => !kept.has(id(t)) && !gone(t))];
         landed(repo.full, { whole: true });
       },
       onFile: (repo) => {
@@ -150,7 +153,7 @@ async function refresh({ quiet = false } = {}) {
       onTicket: ({ repo, ticket }) => {
         if (!current()) return;
         const had = data().tickets.find((t) => id(t) === id(ticket));
-        if (had && ours(had)) return;
+        if ((had && ours(had)) || gone(ticket)) return;
         data().tickets = [...data().tickets.filter((t) => t !== had), ticket];
         landed(repo.full);
       },
@@ -346,6 +349,7 @@ function startOver() {
   for (const e of state.ticks.values()) clearTimeout(e.timer);
   state.ticks.clear();
   state.moving.clear();
+  state.gone.clear();
   blobs.clear();
 }
 
@@ -410,11 +414,12 @@ function card(t, { compact = false } = {}) {
   if (asks(t)) chips.push(h("span", { class: "chip ask", text: "question" }));
   if (t.status === "artifacts-ready" && t.go) chips.push(h("span", { class: "chip low", text: "your go" }));
   const waits = waitsFor(t, ticketsOf(t.repo), state.reading.has(t.repo));
+  const about = (t.status === "my-list" && toDo(t)) || t.spokenSummary;
   return h("a", { class: "card", href: ticketHash(t.repo, t.name) },
     h("div", { class: "meta" }, ...chips),
     h("div", { class: "title", text: t.title }),
     waits ? h("div", { class: "waits muted small", text: `Waits for: ${waits}` }) : null,
-    !compact && t.spokenSummary ? h("div", { class: "summary", text: t.spokenSummary }) : null);
+    !compact && about ? h("div", { class: "summary", text: about }) : null);
 }
 
 function renderTickets(repo) {
@@ -447,16 +452,22 @@ function renderNew(repo) {
   const details = h("textarea", { id: "new-details", rows: 6 });
   details.value = d.details;
   const priority = h("select", { id: "new-priority" }, ...PRIORITIES.map((p) => h("option", { value: p, text: p, selected: p === d.priority })));
+  // a project whose kit is from before the column isn't offered it
+  const mine = wordFor("my-list", repo.words) ? h("input", { type: "checkbox", id: "new-mine", checked: Boolean(d.mine) }) : null;
+  const what = h("p", { class: "muted small" });
   const add = h("button", { class: "primary", id: "new-add" });
   const clear = h("button", { text: "Clear" });
   const look = () => {
-    for (const x of [title, details, priority]) x.disabled = busy();
+    for (const x of [title, details, priority, mine].filter(Boolean)) x.disabled = busy();
+    what.textContent = state.offline ? "Offline: it can be added once GitHub can be reached. What you type is kept."
+      : mine && mine.checked ? "It's yours: it goes on My list, Claude does nothing with it, and Done deletes it. Whoever can read this repo can read it too."
+        : "It starts in Triage. Claude writes its draft proposal at the next stand-up.";
     add.textContent = busy() ? "Saving\u2026" : "Add ticket";
     add.disabled = busy() || state.offline || !title.value.trim();
     clear.disabled = busy() || !(title.value || details.value);
   };
-  const keep = () => { Object.assign(d, { title: title.value, details: details.value, priority: priority.value }); drafts.set(repo.full, d); look(); };
-  for (const x of [title, details, priority]) x.addEventListener("input", keep);
+  const keep = () => { Object.assign(d, { title: title.value, details: details.value, priority: priority.value, mine: Boolean(mine && mine.checked) }); drafts.set(repo.full, d); look(); };
+  for (const x of [title, details, priority, mine].filter(Boolean)) x.addEventListener("input", keep);
   clear.addEventListener("click", () => { drafts.clear(repo.full); renderNew(repo); });
   add.addEventListener("click", async () => {
     if (add.disabled || !state.gh) return;
@@ -473,7 +484,7 @@ function renderNew(repo) {
         state.data.tickets = [...state.data.tickets.filter((x) => id(x) !== id(t)), t];
         remember();
       }
-      toast("Added to Triage.");
+      toast(`Added to ${nameOf(t.status)}.`);
       if (here()) location.hash = ticketHash(repo.full, t.name); else redraw();
     } catch (e) {
       state.adding.delete(repo.full);
@@ -485,7 +496,8 @@ function renderNew(repo) {
   render(h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), h("h1", { text: "New ticket" }),
     h("div", { class: "form", "data-offline": String(state.offline) }, h("label", { for: "new-title", text: "Title" }), title, h("label", { for: "new-details", text: "Details" }), details,
       h("label", { for: "new-priority", text: "Priority" }), priority,
-      h("p", { class: "muted small", text: state.offline ? "Offline: it can be added once GitHub can be reached. What you type is kept." : "It starts in Triage. Claude writes its draft proposal at the next stand-up." }),
+      mine ? h("label", { class: "check" }, mine, "Something for me to do: put it on My list") : null,
+      what,
       h("div", { class: "row" }, add, clear)));
 }
 
@@ -683,9 +695,26 @@ function applyLocal(t, lines, fields, word) {
   t.proposalApproved = proposalApproved(t.entries);
   t.go = goGiven(t.entries);
   t.result = last(t.entries, "Result");
-  t.note = last(t.entries, "Note");
+  t.note = lastNote(t.entries);
   t.word = word;
+  if (fields && "back_to" in fields) t.backTo = fields.back_to;
   t.status = statusOf(t);
+}
+
+/** Done on one of the maintainer's own: it is deleted on GitHub, and then here. */
+async function performRemove(t) {
+  if (state.offline) { toast("Offline: nothing was changed."); return false; }
+  try { await removeOwn(state.gh, repoOf(t), t); } catch (e) {
+    toast(`Not deleted: ${e.message}`, { ms: 7000 });
+    refresh({ quiet: true });
+    return false;
+  }
+  if (!state.data) return true;                            // the token was forgotten meanwhile
+  state.gone.set(id(t), Date.now());
+  state.data.tickets = state.data.tickets.filter((x) => id(x) !== id(t));
+  remember();
+  state.route.screen === "projects" ? route() : refreshNav();
+  return true;
 }
 
 async function perform(t, { lines, fields = null, expect = null, still = null, summary }) {
@@ -767,11 +796,11 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
   const show = () => { state.hidden.delete(c.key); };
   // what was done shows at once and is written after the Undo time. Undo brings the card back; when the write fails it
   // comes back behind the card that is on screen by then, where something may be half typed
-  const act = (what, { lines, fields = null, expect }, mark, unmark) => {
+  const act = (what, { lines, fields = null, expect, remove = false }, mark, unmark) => {
     mark();
     again();
     later(t.repo, `${what}: ${t.title}`, async () => {
-      const ok = await perform(t, { lines, fields, expect, summary: what.toLowerCase() });
+      const ok = remove ? await performRemove(t) : await perform(t, { lines, fields, expect, summary: what.toLowerCase() });
       unmark(ok);
       if (state.deck === deck) renderDeck(repo, stage, { live: true });
       return ok;
@@ -793,6 +822,8 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
     body.push(h("p", { class: "muted", text: open.note }));
   } else if (c.kind === "testing" && t.try) {
     body.push(h("p", {}, h("strong", { text: "Try: " }), ...linked(t.try)), copyButtons(codeToTry(t)));
+  } else if (c.kind === "yours" && toDo(t)) {
+    body.push(h("p", {}, h("strong", { text: "To do: " }), ...linked(toDo(t))));
   } else if (c.kind === "attention" && t.note) {
     body.push(h("p", {}, ...linked(t.note)));
   } else if (c.kind === "go") {
@@ -807,7 +838,7 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
       h("p", {}, ...linked(said.text)),
       said.text.length > 140 ? h("a", { href: ticketHash(t.repo, t.name), text: "More" }) : null, copyButtons(said.code)));
   }
-  const does = right && (c.kind === "proposal" && open.left.length
+  const does = right && (c.kind === "yours" ? doneMeans(t) : c.kind === "proposal" && open.left.length
     ? `approves it, with Claude's picks for the ${open.left.length === 1 ? "question" : `${open.left.length} questions`} left` : `${right.label[0].toLowerCase()}${right.label.slice(1)}`);
   const el = h("article", { class: "swipe" },
     h("div", { class: "meta" }, h("span", { class: `standing ${t.status}`, text: standing(t) }), h("span", { class: "count", text: place })),
@@ -818,7 +849,7 @@ function renderDeck(repo, stage = "", { live = false } = {}) {
   const go = (dir) => {
     if (dir === "left") { hide(); again(); return; }
     if (!right) { location.hash = ticketHash(t.repo, t.name); return; }
-    act(right.label, { lines: right.lines, fields: right.fields, expect: [t.status] }, hide, (ok) => { if (!ok) show(); });
+    act(right.label, { ...right, expect: [t.status] }, hide, (ok) => { if (!ok) show(); });
   };
   swipeable(el, go);
   const press = right && c.kind !== "question" ? (c.kind === "proposal" ? (open.left.length ? "Approve with the picks" : "Approve proposal") : right.label) : "";
@@ -978,11 +1009,11 @@ function renderTicket(repo, name) {
   ];
   if (t.dependsOn.length) parts.push(needsList(repo, t));
 
-  if (moving) parts.push(h("p", { class: "muted", text: `Moves to ${nameOf(moving)} once the time to undo is over.` }));
+  if (moving) parts.push(h("p", { class: "muted", text: moving === "gone" ? "It is deleted once the time to undo is over." : `Moves to ${nameOf(moving)} once the time to undo is over.` }));
   else parts.push(...decisions(t, done));
 
-  const arts = h("div", { class: "artifacts" }, h("p", { class: "muted", text: "Reading the change\u2026" }));
-  if (t.place === "change" || t.place === "archive") {
+  const arts = t.place === "mine" ? null : h("div", { class: "artifacts" }, h("p", { class: "muted", text: "Reading the change\u2026" }));
+  if (!arts) { /* one of the maintainer's own has no change */ } else if (t.place === "change" || t.place === "archive") {
     if (state.unfolded.of !== id(t)) state.unfolded = { of: id(t), names: new Set(t.status === "proposal" ? ["proposal.md"] : []) };
     const open = state.unfolded.names;
     loadArtifacts(state.gh, repo, t).then(({ files, branch }) => {
@@ -991,7 +1022,7 @@ function renderTicket(repo, name) {
         h("summary", { text: n.replace(".md", "") }), n === "tasks.md" ? taskList(repo, t, files[n], branch) : renderMarkdown(files[n]))) : [h("p", { class: "muted", text: "No proposal yet." })]));
     }).catch(() => arts.replaceChildren(h("p", { class: "muted", text: "Couldn't read the change's files." })));
   } else arts.replaceChildren(h("p", { class: "muted", text: "An idea: no proposal yet." }));
-  parts.push(h("h2", { text: "The change" }), arts);
+  if (arts) parts.push(h("h2", { text: "The change" }), arts);
   parts.push(h("h2", { text: "Conversation" }), conversation(t));
   const stage = state.paused.slice(repo.full.length + 1);
   render(state.paused ? h("a", { href: reviewHash(repo.full, stage), class: "back", text: "\u2190 Review" }) : h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), ...parts);
@@ -1023,6 +1054,16 @@ function decisions(t, done) {
       [["Go", () => perform(t, { lines: ["Answer: Go"], fields: { status: "in-progress" }, expect: ["artifacts-ready"], summary: "go" })]],
       (note) => perform(t, { lines: [`Note: ${note}`], expect: ["artifacts-ready"], summary: "notes on the plan" }), done, t.go ? "Notes take the go back." : ""));
   }
+  if (t.status === "my-list") {
+    const end = doneWith(t);
+    const box = decisionBox(`To do: ${toDo(t) || t.title}`, [], (note) => perform(t, { lines: [`Note: ${note}`], expect: ["my-list"], summary: "notes" }), done,
+      t.place === "mine" ? "Notes stay with the ticket until it is deleted." : "Say here what Claude needs to know, such as where the file is, before you tap Done.");
+    if (end) {
+      box.firstElementChild.after(h("div", { class: "row" }, h("button", { class: "primary", text: end.label, disabled: state.offline, onclick: () => finish(t, end, done) })),
+        h("p", { class: "muted small", text: t.place === "mine" ? "Done deletes it." : `Done puts it back in ${nameOf(backTo(t))}.` }));
+    }
+    parts.push(box);
+  }
   const since = goSince(t);
   if (since) {
     parts.push(decisionBox(`You approved this build on ${dayName(new Date(`${since}T12:00`))}. It hasn't started: Claude asks once more before it builds.`, [],
@@ -1036,7 +1077,7 @@ function decisions(t, done) {
 /** The ticket's status, as a list of the columns it can be moved to. Picking one opens a box in `slot`: what the move
  *  sets off, room to say why, and nothing written before Move. */
 function statusPicker(repo, t, slot, done) {
-  if (t.archived) return h("span", { class: "chip", text: nameOf(t.status) });
+  if (t.archived || t.place === "mine") return h("span", { class: "chip", text: nameOf(t.status) });
   const to = state.moving.get(id(t)) || t.status;
   const options = movesFor(t, repo.words);
   const pick = h("select", { class: "status", "aria-label": "Status", disabled: state.offline || underway(t) || state.moving.has(id(t)), onchange: () => open(pick.value) },
@@ -1044,8 +1085,8 @@ function statusPicker(repo, t, slot, done) {
   const close = () => { pick.value = t.status; slot.replaceChildren(); };
   const open = (status) => {
     if (status === t.status) return close();
-    const needed = status === "feedback";
-    const why = h("textarea", { rows: 2, placeholder: needed ? "Why" : "Why (optional)", "aria-label": "Why", oninput: () => { go.disabled = needed && !why.value.trim(); } });
+    const needed = status === "feedback" || status === "my-list";
+    const why = h("textarea", { rows: 2, placeholder: status === "my-list" ? "What you have to do" : needed ? "Why" : "Why (optional)", "aria-label": "Why", oninput: () => { go.disabled = needed && !why.value.trim(); } });
     const go = h("button", { class: "primary", text: "Move", disabled: needed, onclick: () => move(repo, t, status, why.value, done) });
     slot.replaceChildren(h("section", { class: "decide moving" }, h("p", {}, h("strong", { text: `Move to ${nameOf(status)}` })), h("p", { class: "small", text: moveMeans(t, status) }),
       why, h("div", { class: "row" }, go, h("button", { text: "Cancel", onclick: () => { close(); pick.focus(); } }))));
@@ -1065,6 +1106,21 @@ function move(repo, t, status, why, done) {
     done();
     return ok;
   }, () => { state.moving.delete(id(t)); done(); });
+}
+
+/** Done, from a ticket's page: it shows at once and is written after the same Undo as a swipe. */
+function finish(t, end, done) {
+  state.moving.set(id(t), end.remove ? "gone" : backTo(t));
+  done();
+  const over = () => { state.moving.delete(id(t)); done(); };
+  later(t.repo, `Done: ${t.title}`, async () => {
+    const ok = end.remove ? await performRemove(t) : await perform(t, { ...end, expect: ["my-list"], summary: "done" });
+    if (ok && end.remove && state.route.repo === t.repo && state.route.ticket === t.name) {
+      state.moving.delete(id(t));
+      location.hash = projectHash(t.repo);
+    } else over();
+    return ok;
+  }, over);
 }
 
 /** Every ticket this one depends on, where each stands, and a way to it. */

@@ -2,8 +2,9 @@
 import { summarize, parseConversation, appendEntry, setFields, setTicks, parseTicket, idOf, nameOf, wordFor, nameFor, newTicket } from "./tickets.js";
 
 const MARKER = ".stand-up.yaml";
-const LIVE = /^openspec\/(changes|ideas)\/([a-z0-9][a-z0-9-]*)\/(ticket|conversation)\.md$/;
+const LIVE = /^openspec\/(changes|ideas|mine)\/([a-z0-9][a-z0-9-]*)\/(ticket|conversation)\.md$/;
 const ARCHIVED = /^openspec\/changes\/archive\/((\d{4}-\d{2}-\d{2})-([a-z0-9-]+))\/(ticket|conversation)\.md$/;
+const PLACES = { changes: "change", ideas: "idea", mine: "mine" };         // mine: the maintainer's own, with no change behind them
 const ARTIFACTS = ["proposal.md", "design.md", "tasks.md"];
 export const KEEP_ARCHIVED = 8;
 /** Ends the first line of every commit from the board, which holds only ticket files. The mark keeps GitHub from running a check for each tap;
@@ -38,7 +39,7 @@ export function ticketFiles(tree, named = new Set()) {
     }
     m = e.path.match(LIVE);
     if (m && !(m[1] === "changes" && m[2] === "archive")) {
-      add(`${m[1]}/${m[2]}`, { name: m[2], place: m[1] === "changes" ? "change" : "idea", folder: `openspec/${m[1]}/${m[2]}`, archived: false }, m[3], e.sha);
+      add(`${m[1]}/${m[2]}`, { name: m[2], place: PLACES[m[1]], folder: `openspec/${m[1]}/${m[2]}`, archived: false }, m[3], e.sha);
     }
   }
   const out = [];
@@ -179,36 +180,58 @@ export async function loadArtifacts(gh, repo, ticket) {
   return { files, branch: there ? open : "" };
 }
 
-const FOLDER = /^openspec\/(?:changes|ideas)\/(?:archive\/(?:\d{4}-\d{2}-\d{2}-)?)?([^/]+)\//;
+const FOLDER = /^openspec\/(?:changes|ideas|mine)\/(?:archive\/(?:\d{4}-\d{2}-\d{2}-)?)?([^/]+)\//;
 
 /**
- * Make a ticket, in Triage: {title, details, priority, name}. Its history goes first, because a folder without
+ * Make a ticket: {title, details, priority, name, mine}. It starts in Triage; with `mine` it is one of the maintainer's own, on My list. Its history goes first, because a folder without
  * ticket.md is no ticket. `name` is the folder of a try that only got that far, and `onName` says it as soon as it did.
  * Never writes over a file of another ticket. Returns the ticket as the board shows it.
  */
 export async function addTicket(gh, repo, draft, onName = nothing) {
-  const word = wordFor("triage", repo.words);
-  if (!word) throw new Error("this project's stand-up kit has no Triage");
+  const status = draft.mine ? "my-list" : "triage", place = draft.mine ? "mine" : "idea", within = `openspec/${draft.mine ? "mine" : "ideas"}`;
+  const word = wordFor(status, repo.words);
+  if (!word) throw new Error(`this project's stand-up kit has no ${nameOf(status)}`);
   let mine = draft.name;
   for (let attempt = 0; ; attempt++) {
     const files = new Map((await gh.tree(repo.owner, repo.name, repo.branch)).filter((e) => e.type === "blob").map((e) => [e.path, e.sha]));
     if (!files.size) throw new Error("the project's files can't be read");
-    const begun = mine && files.has(`openspec/ideas/${mine}/conversation.md`) && !files.has(`openspec/ideas/${mine}/ticket.md`);
+    const begun = mine && files.has(`${within}/${mine}/conversation.md`) && !files.has(`${within}/${mine}/ticket.md`);
     const taken = new Set([...files.keys()].map((p) => (p.match(FOLDER) || [])[1]).filter((x) => x && !(begun && x === mine)));
     const name = begun ? mine : nameFor(draft.title, taken);
-    const folder = `openspec/ideas/${name}`, msg = `${name}: new ticket ${BOARD}`;
+    const folder = `${within}/${name}`, msg = `${name}: new ticket ${BOARD}`;
     const text = newTicket(draft, word);
     const write = (path, body) => gh.put(repo.owner, repo.name, `${folder}/${path}`, repo.branch, body, files.get(`${folder}/${path}`) || null, msg);
     try {
       await write("conversation.md", text.conversation);
       onName(mine = name);
       await write("ticket.md", text.ticket);
-      return { ...summarize({ repo: repo.full, name, place: "idea", ticketText: text.ticket, conversationText: text.conversation, archived: false, planWritten: false }), folder, proposalSha: null };
+      return { ...summarize({ repo: repo.full, name, place, ticketText: text.ticket, conversationText: text.conversation, archived: false, planWritten: false }), folder, proposalSha: null };
     } catch (e) {
       if (attempt < 2 && (e.status === 409 || e.status === 422)) continue;        // somebody was faster: look again
       throw e;
     }
   }
+}
+
+/**
+ * Done, on a ticket of the maintainer's own: delete it, both files in one commit. Its folder is read again first, and nothing is deleted unless it is in
+ * `openspec/mine`, holds only the ticket and its conversation, stands on My list, and no change or idea has its name. As `tickets done`.
+ */
+export async function removeOwn(gh, repo, ticket) {
+  const folder = `openspec/mine/${ticket.name}`;
+  if (ticket.place !== "mine" || ticket.folder !== folder || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(ticket.name)) throw new Error("only a ticket of your own can be deleted");
+  const now = await gh.file(repo.owner, repo.name, `${folder}/ticket.md`, repo.branch);
+  if (!now) throw new Error("the ticket is gone already");
+  if (idOf(parseTicket(now.text).head.status) !== "my-list") throw new Error("it isn't on My list any more, so nothing was deleted");
+  await gh.remove(repo.owner, repo.name, repo.branch, (all) => {
+    const files = all.filter((e) => e.type !== "tree").map((e) => e.path);
+    const here = files.filter((p) => p.startsWith(`${folder}/`));
+    const more = here.filter((p) => ![`${folder}/ticket.md`, `${folder}/conversation.md`].includes(p));
+    if (more.length) throw new Error(`its folder also holds ${more[0].slice(folder.length + 1)}, so nothing was deleted`);
+    if (files.some((p) => p !== folder && !p.startsWith(`${folder}/`) && (p.match(FOLDER) || [])[1] === ticket.name)) throw new Error("a change or an idea has its name too, so nothing was deleted");
+    if (all.find((e) => e.path === `${folder}/ticket.md`)?.sha !== now.sha) throw new Error("it was changed a moment ago, so nothing was deleted");
+    return here;
+  }, `${ticket.name}: done ${BOARD}`);
 }
 
 /** Save the maintainer's ticks, a Map of task text -> done, in one commit on `branch`. The file is read again first, and

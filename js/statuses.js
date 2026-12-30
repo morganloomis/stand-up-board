@@ -4,6 +4,7 @@ export const LIST = [
   {"id": "proposal", "name": "Proposal", "was": ["proposed"]},
   {"id": "artifacts-ready", "name": "Artifacts ready", "was": ["planned"]},
   {"id": "feedback", "name": "Feedback", "was": ["needs-feedback", "blocked"]},
+  {"id": "my-list", "name": "My list", "was": []},
   {"id": "testing", "name": "Testing", "was": []},
   {"id": "approved", "name": "Approved", "was": []},
   {"id": "canceled", "name": "Canceled", "was": []},

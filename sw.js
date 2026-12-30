@@ -1,6 +1,6 @@
 // Keeps the app's own files for offline use. GitHub API calls are never cached here: the app keeps
 // its last read of the tickets itself.
-const CACHE = "standup-board-v14";
+const CACHE = "standup-board-v15";
 const SHELL = ["./", "index.html", "app.css", "manifest.webmanifest", "icons/icon.svg", "icons/icon-192.png",
   "js/main.js", "js/routes.js", "js/tickets.js", "js/statuses.js", "js/github.js", "js/store.js", "js/data.js", "js/time.js", "js/md.js", "js/links.js"];
 

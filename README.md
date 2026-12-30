@@ -4,7 +4,7 @@ A web app for the stand-up voice ticket kit. Choose a project, which is any GitH
 installed, and it shows that project in tabs. The project list says how many things need you in
 each, and the board opens on the project you used last.
 
-**Tickets** shows the project's tickets in seven columns: Triage, Proposal, Artifacts ready, Feedback, Testing,
+**Tickets** shows the project's tickets in eight columns: Triage, Proposal, Artifacts ready, Feedback, My list, Testing,
 Approved and Canceled. A ticket Claude is working on is on none of them until it needs you or is ready to
 test. It lets you:
 
@@ -16,6 +16,10 @@ test. It lets you:
   branch that isn't merged yet, the list and your ticks are that branch's, and the page says so;
 - add a ticket with **New ticket** on the Tickets tab: a title, details and a priority. It starts in Triage, and Claude writes
   its draft proposal at the next stand-up. What you type stays on the device until it is saved;
+- keep what only you can do on **My list**: a project ticket that waits for you to find a file or record a video, and to-dos of your own. Each says what there is to do.
+  **Done**, on its page, on its card or by swiping right, puts a project ticket back in the column it came from, and deletes one of your own, both files in one
+  commit. There are a few seconds to undo, and it never deletes a ticket that has a change behind it or anything else in its folder;
+- put something on My list from **New ticket**, with the tick under Priority. Claude does nothing with it. It is a file in the project's repo, so keep private details out;
 - move a ticket to another column from the status at the top of its page, with a line to say why and a few seconds to undo.
   From then on it stays there: an OK you gave before doesn't move it on;
 - answer Claude's questions with a tap (buttons, or checkboxes when several answers fit), or in your own words;

@@ -3,7 +3,7 @@
 import { LIST } from "./statuses.js";
 
 export const PRIORITIES = ["high", "medium", "low"];
-export const FIELDS = ["title", "status", "priority", "order", "branch", "depends_on", "spoken_summary", "created", "updated"];
+export const FIELDS = ["title", "status", "back_to", "priority", "order", "branch", "depends_on", "spoken_summary", "created", "updated"];
 export const KINDS = ["Q", "Question", "Answer", "Request", "Note", "Result", "Try"];
 const KIND_RE = new RegExp(`^(?:- )?(${KINDS.join("|")}): (.*)$`);
 const ENTRY_RE = /^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) \u00b7 (\w+) \u00b7 (\w+)\s*$/;
@@ -48,7 +48,7 @@ function formatValue(key, value) {
 
 export function writeTicket(t) {
   const keys = [...FIELDS, ...t.order.filter((k) => !FIELDS.includes(k))];
-  const head = keys.filter((k) => k in t.head).map((k) => `${k}: ${formatValue(k, t.head[k])}`.trimEnd()).join("\n");
+  const head = keys.filter((k) => k in t.head && (k !== "back_to" || t.head[k])).map((k) => `${k}: ${formatValue(k, t.head[k])}`.trimEnd()).join("\n");
   return `---\n${head}\n---\n${t.body}`.replace(/\n/g, t.eol);
 }
 
@@ -108,11 +108,18 @@ export function flat(entries) {
   return entries.flatMap((e) => e.lines);
 }
 
+/** The two lines that say a ticket went on My list or came off it. They are signposts: they answer nothing and take no OK or go back. */
+export const TO_LIST = "Put on My list.", OFF_LIST = "Done on My list.";
+const signpost = ([kind, text]) => kind === "Note" && (text.startsWith(TO_LIST) || text.startsWith(OFF_LIST));
+
+/** The conversation without those, so that a ticket comes back from My list as it left. As tickets.py's counted. */
+const counted = (entries) => entries.map((e) => (e.lines.some(signpost) ? { ...e, lines: e.lines.filter((l) => !signpost(l)) } : e));
+
 /** The last question still open. What closes it: an answer, whoever logged it; a Q and A that repeats it; or a note
  *  by the maintainer. Claude's own note doesn't. tickets.py has the same rule. */
 export function openQuestion(entries) {
   let q = "";
-  for (const { who, lines } of entries) {
+  for (const { who, lines } of counted(entries)) {
     for (const [kind, text] of lines) {
       if (kind === "Question") q = text;
       else if (kind === "Answer" || (kind === "Note" && who !== "claude") || (kind === "Q" && repeats(q, text))) q = "";
@@ -130,6 +137,7 @@ const MOVED_RE = /^(?:Parked\. )?Moved from .+ to .+/;
 /** The conversation from the maintainer's last move by hand on: an older OK, go or answer doesn't count any more. As
  *  tickets.py's since_move. */
 function sinceMove(entries) {
+  entries = counted(entries);
   let from = [0, 0];
   entries.forEach(({ who, lines }, i) => lines.forEach(([kind, text], j) => { if (kind === "Note" && who !== "claude" && MOVED_RE.test(text)) from = [i, j]; }));
   return entries.slice(from[0]).map((e, i) => (i ? e : { ...e, lines: e.lines.slice(from[1]) }));
@@ -220,6 +228,9 @@ export function last(entries, kind) {
   return all.length ? all.at(-1)[1] : "";
 }
 
+/** The latest note that says something, and not only that the ticket was on My list. */
+export const lastNote = (entries) => last(counted(entries), "Note");
+
 function pad(n) { return String(n).padStart(2, "0"); }
 
 export function stamp(date = new Date()) {
@@ -261,7 +272,7 @@ export function nameFor(title, taken = new Set()) {
   }
 }
 
-/** The two files of a new idea, as `tickets new` writes them. `word` is the project's own for Triage. */
+/** The two files of a new idea, or of a ticket of the maintainer's own, as `tickets new` writes them. `word` is the project's own for the status. */
 export function newTicket({ title, details = "", priority = "medium" }, word = "triage", date = new Date()) {
   title = title.split(/\s+/).join(" ").trim();
   const said = details.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -288,14 +299,14 @@ export const idOf = (word) => IDS.get(word) || word || "";
 export function wordFor(id, known) {
   const s = LIST.find((x) => x.id === id);
   if (!s) return id;
-  if (!known) return id === "in-progress" || id === "canceled" ? null : s.was[0] || s.id;
+  if (!known) return ["in-progress", "canceled", "my-list"].includes(id) ? null : s.was[0] || s.id;
   return [s.word || s.id, s.id, ...s.was].find((w) => known.includes(w)) || null;
 }
 
 /** The maintainer put it aside: a note that starts with "Parked" or "Shelved", and nothing asked or answered since. */
 function parked(entries) {
   let out = false;
-  for (const [k, x] of flat(entries)) {
+  for (const [k, x] of flat(counted(entries))) {
     if (k === "Note" && /^(parked|shelved)\b/i.test(x)) out = true;
     else if (["Request", "Question", "Answer", "Q"].includes(k)) out = false;
   }
@@ -399,7 +410,8 @@ export function summarize({ repo, name, place, ticketText, conversationText, arc
     go: goGiven(entries),
     result: last(entries, "Result"),
     try: last(entries, "Try"),
-    note: last(entries, "Note"),
+    note: lastNote(entries),
+    backTo: idOf(String(t.head.back_to || "")),
   };
   out.status = statusOf(out);
   if (archived && out.status !== "canceled") out.status = "approved";     // whatever word it was archived with
@@ -448,6 +460,7 @@ function kindOf(t) {
   if (closed(t)) return "look";
   if (t.status === "feedback") return t.question ? "question" : "attention";
   if (t.status === "artifacts-ready") return "go";
+  if (t.status === "my-list") return "yours";
   return WAITS.includes(t.status) ? t.status : "look";
 }
 
@@ -459,7 +472,7 @@ function cards(tickets, hidden) {
 /** The first words on a card: the ticket's column, and what it waits for there. */
 export function standing(t) {
   const more = { feedback: "waits for your answer", proposal: "waits for your OK", testing: "waits for your test",
-    "artifacts-ready": t.go ? "you gave your go" : "a go to build", "in-progress": goSince(t) && "approved, not started" }[t.status];
+    "my-list": t.place === "mine" ? "yours to do" : "waits until you've done your part", "artifacts-ready": t.go ? "you gave your go" : "a go to build", "in-progress": goSince(t) && "approved, not started" }[t.status];
   return more ? `${nameOf(t.status)}: ${more}` : nameOf(t.status);
 }
 
@@ -472,7 +485,8 @@ export function latest(t) {
   if (!e) return null;
   const shown = (kind, text) => (kind === "Question" && asks(t) && text === t.rawQuestion)
     || (kind === "Try" && t.status === "testing" && text === t.try)
-    || (kind === "Note" && t.status === "feedback" && !t.question && text === t.note);
+    || (kind === "Note" && t.status === "feedback" && !t.question && text === t.note)
+    || (t.status === "my-list" && (text === `${TO_LIST} ${toDo(t)}` || (kind === "Request" && t.place === "mine")));
   const text = e.lines.filter(([kind, x]) => !shown(kind, x))
     .map(([kind, x]) => (kind === "Q" ? x.replace(/ A: /, " ") : kind === "Question" ? parseQuestion(x).text : x)).join(" ");
   const code = t.status === "testing" && t.try && e.lines.some(([kind]) => kind === "Try") ? [] : e.code || [];
@@ -481,7 +495,7 @@ export function latest(t) {
 
 // ---------------------------------------------------------------- moving a ticket by hand
 
-const IDEA_STATUSES = ["triage", "feedback", "canceled"];
+const IDEA_STATUSES = ["triage", "feedback", "my-list", "canceled"];
 
 /** Claude is on it, so nobody moves it. One that only has the go can still be moved, which takes the go back. */
 export const underway = (t) => t.status === "in-progress" && !goSince(t);
@@ -489,9 +503,10 @@ export const underway = (t) => t.status === "in-progress" && !goSince(t);
 /** Where a ticket can be moved to from its page, where it is now among them: [[id, name]]. `words`: those the
  *  project's own kit knows. */
 export function movesFor(t, words) {
+  if (t.place === "mine") return [[t.status, nameOf(t.status)]];
   const here = t.status === "in-progress" ? [[t.status, nameOf(t.status)]] : [];
   return underway(t) ? here : [...here, ...COLUMNS].filter(([id]) => id === t.status || (wordFor(id, words)
-    && (id !== "artifacts-ready" || t.planWritten) && (t.place !== "idea" || IDEA_STATUSES.includes(id))));
+    && (id !== "artifacts-ready" || t.planWritten) && (id !== "my-list" || !closed(t)) && (t.place !== "idea" || IDEA_STATUSES.includes(id))));
 }
 
 /** What a move sets off, in a line. */
@@ -501,9 +516,10 @@ export function moveMeans(t, to) {
     proposal: "It waits for your OK again.",
     "artifacts-ready": "It can be offered as one to build. Nothing starts without your go.",
     feedback: "The next stand-up asks about it first, so say why.",
+    "my-list": `It waits until you've done your part, so say what that is. Done puts it back in ${nameOf(t.status)}.`,
     testing: "It waits for your test, and tickets that wait for it can go on.",
     approved: t.status === "proposal" ? "This closes the ticket. To let Claude write its plan, use Approve proposal."
-      : "The next Claude session archives it, or asks you first when tasks are still open.",
+      : "The next Claude session ticks what is still open and archives it.",
     canceled: "It is closed without being built. The next Claude session archives it; until then you can move it back.",
   }[to];
 }
@@ -511,10 +527,33 @@ export function moveMeans(t, to) {
 /** The lines and fields that move it, as `tickets move` writes them. */
 export function moveTo(t, to, why = "") {
   why = why.split(/\s+/).join(" ").trim();
+  if (to === "my-list") return { lines: [`Note: ${TO_LIST} ${why}`], fields: { status: to, back_to: t.status } };
   const usual = to === "approved" && t.status === "testing";       // what the Approve button does
   const note = [usual ? "" : `${to === "triage" ? "Parked. " : ""}Moved from ${nameOf(t.status)} to ${nameOf(to)}.`, why].filter(Boolean).join(" ");
-  return { lines: [note && `Note: ${note}`, to === "approved" && "Answer: Approved"].filter(Boolean), fields: { status: to } };
+  return { lines: [note && `Note: ${note}`, to === "approved" && "Answer: Approved"].filter(Boolean), fields: { status: to, ...(t.status === "my-list" ? { back_to: "" } : {}) } };
 }
+
+// ---------------------------------------------------------------- My list
+
+/** What the maintainer has to do: the line it was put on the list with, or their own request. As tickets.py's to_do. */
+export function toDo(t) {
+  if (t.place === "mine") return flat(t.entries).filter(([k]) => k === "Request").map(([, x]) => x).join(" ");
+  const said = flat(t.entries).filter(([k, x]) => k === "Note" && x.startsWith(TO_LIST));
+  return said.length ? said.at(-1)[1].slice(TO_LIST.length).trim() : "";
+}
+
+/** The status that Done puts a project ticket back in. As tickets.py's back. */
+export const backTo = (t) => t.backTo || (t.planWritten ? "artifacts-ready" : t.proposalSha ? "proposal" : "triage");
+
+/** What Done does: a project ticket goes back to where it was, and one of the maintainer's own is deleted. null: it can't go back there. */
+export function doneWith(t) {
+  if (t.place === "mine") return { remove: true, label: "Done" };
+  const to = backTo(t);
+  return NAMES.has(to) && !["my-list", "approved", "canceled"].includes(to) ? { fields: { status: to, back_to: "" }, lines: [`Note: ${OFF_LIST}`], label: "Done" } : null;
+}
+
+/** What Done means for this ticket, in a few words. */
+export const doneMeans = (t) => (t.place === "mine" ? "done, and it is deleted" : `done, and it goes back to ${nameOf(backTo(t))}`);
 
 /** What a right swipe does to a card: {fields?, lines?, label} or null (open the ticket instead). `left` is how many
  *  of a proposal's questions aren't answered yet. */
@@ -529,6 +568,7 @@ export function rightSwipe(card, { left = 0, withPicks = APPROVES_WITH_PICKS } =
     return pick ? { lines: [`Answer: ${pick}`], label: `Answered: ${pick}` } : null;
   }
   if (card.kind === "testing") return { fields: { status: "approved" }, lines: ["Answer: Approved"], label: "Approved" };
+  if (card.kind === "yours") return doneWith(t);
   if (card.kind === "go") return { fields: { status: "in-progress" }, lines: ["Answer: Go"], label: "Go" };
   return null;
 }
@@ -547,6 +587,8 @@ export function spoken(t) {
     }
   } else if (t.status === "testing" && t.try) {
     parts.push(`To try: ${t.try}`);
+  } else if (t.status === "my-list" && toDo(t)) {
+    parts.push(`To do: ${toDo(t)}`);
   }
   return parts.join(" ");
 }
