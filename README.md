@@ -4,6 +4,10 @@ A web app for the stand-up voice ticket kit. Choose a project, which is any GitH
 installed, and it shows that project in tabs. The project list says how many things need you in
 each, and the board opens on the project you used last.
 
+A project without tickets isn't shown, and archived tickets don't count. It is back as soon as it has one: **New ticket** on the project
+list can add the first, since its form lists every project. A project whose tickets couldn't be read stays, and says so. **Whole week** still
+counts the time that was logged on a project without tickets.
+
 **Tickets** shows the project's tickets in eight columns: Triage, Proposal, Artifacts ready, Feedback, My list, Testing,
 Approved and Canceled. A ticket Claude is working on is on none of them until it needs you or is ready to
 test. It lets you:

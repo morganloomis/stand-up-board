@@ -113,6 +113,15 @@ async function readProject(gh, r, { rank, onFound, onList, onFile, onTicket }) {
 
 const nothing = () => {};
 
+/** A project without a ticket, archived ones aside. False while that isn't known: it, or a ticket of it, couldn't be read. `data` has the tickets, and by
+ *  name the projects that `failed` and those with tickets `missed`. */
+export function isEmpty(data, full) {
+  return ![data.failed, data.missed].some((some) => (some || []).includes(full)) && !data.tickets.some((t) => t.repo === full && !t.archived);
+}
+
+/** The projects of the live tickets that couldn't be read. */
+export const missedIn = (missed) => [...new Set(missed.filter((t) => !t.folder.startsWith("openspec/changes/archive/")).map((t) => t.repo))];
+
 /**
  * Read every repo the token can see that has stand-up installed. The changed files of the project named `first`
  * are asked for before any other's. The callbacks say what is in as it comes: `onFound(repo)`;

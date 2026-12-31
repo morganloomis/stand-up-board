@@ -1,7 +1,7 @@
 // The stand-up board: choose a project, then its tickets, review deck, answers, timesheet and open pull requests.
 import { GitHub } from "./github.js";
 import { settings, drafts, saveSnapshot, loadSnapshot, saveTime, loadTime, BlobCache } from "./store.js";
-import { loadBoard, loadArtifacts, loadPulls, act, saveTicks, addTicket, removeOwn } from "./data.js";
+import { loadBoard, loadArtifacts, loadPulls, act, saveTicks, addTicket, removeOwn, isEmpty, missedIn } from "./data.js";
 import { parseRoute, hashOf, projectHash, ticketHash, reviewHash, newHash } from "./routes.js";
 import {
   COLUMNS, PRIORITIES, compare, deckCards, columnCards, rightSwipe, spoken, stamp,
@@ -91,6 +91,15 @@ const ticketsOf = (full) => state.data.tickets.filter((t) => t.repo === full);
 /** How many of a project's tickets need the maintainer; null until they have been read. */
 const needs = (repo) => (repo.read === false ? null : deckCards(ticketsOf(repo.full)).length);
 
+/** A project without tickets isn't shown, until it has one. While it is being read, the last read says; new to this device, it shows until its list is in. */
+function hidden(repo) {
+  if (unread(repo.full)) return false;                        // its tickets aren't known, so it isn't an empty one
+  if (repo.read === false) return Boolean(repo.empty);
+  return !(state.reading.get(repo.full) || {}).live && isEmpty(state.data, repo.full);
+}
+const showing = () => (state.data ? state.data.repos.filter((r) => !hidden(r)) : []);
+const unread = (full) => [state.data.failed, state.data.missed].some((some) => (some || []).includes(full));
+
 /** A count, which isn't the whole count while the project is still being read. */
 const soFar = (full, n) => (state.reading.has(full) ? `${n} so far` : `${n}`);
 
@@ -132,14 +141,14 @@ async function refresh({ quiet = false } = {}) {
       onFound: (repo) => {
         if (!current()) return;
         const had = repoNamed(repo.full);
-        put({ ...repo, read: had ? had.read !== false : false });
+        put({ ...repo, read: had ? had.read !== false : false, empty: Boolean(had && had.empty) });
         if (!state.reading.has(repo.full)) state.reading.set(repo.full, { done: 0, files: null, waiting: [] });
         landed(repo.full, { whole: true });
       },
       onList: ({ repo, tickets, waiting, files }) => {
         if (!current()) return;
         put({ ...repo, read: true });
-        state.reading.set(repo.full, { done: 0, files, waiting: waiting.map((f) => f.name) });
+        state.reading.set(repo.full, { done: 0, files, waiting: waiting.map((f) => f.name), live: waiting.some((f) => !f.archived) });
         const mine = ticketsOf(repo.full).filter(ours);
         const kept = new Set(mine.map(id));
         data().tickets = [...data().tickets.filter((t) => t.repo !== repo.full), ...mine, ...tickets.filter((t) => !kept.has(id(t)) && !gone(t))];
@@ -157,8 +166,9 @@ async function refresh({ quiet = false } = {}) {
         data().tickets = [...data().tickets.filter((t) => t !== had), ticket];
         landed(repo.full);
       },
-      onRead: ({ repo }) => {
+      onRead: ({ repo, missed }) => {
         if (!current()) return;
+        data().missed = [...(data().missed || []).filter((full) => full !== repo.full), ...missedIn(missed)];
         state.reading.delete(repo.full);
         landed(repo.full, { whole: true });
       },
@@ -172,7 +182,7 @@ async function refresh({ quiet = false } = {}) {
     const known = new Set([...got.repos.map((r) => r.full), ...got.failed]);
     data().repos = data().repos.filter((r) => known.has(r.full));
     data().tickets = data().tickets.filter((t) => known.has(t.repo));
-    Object.assign(data(), { errors: got.errors, failed: got.failed, at: new Date().toISOString() });
+    Object.assign(data(), { errors: got.errors, failed: got.failed, missed: missedIn(got.missed), at: new Date().toISOString() });
     if (!got.failed.length) blobs.inUse = new Set(got.shas);
     blobs.save();
     state.offline = false;
@@ -249,10 +259,10 @@ function nav() {
       : h("a", { href: "#/projects", class: "project" }, h("span", { class: "name", text: r.screen === "projects" ? "stand-up" : "\u2039 Projects" })),
     h("a", { href: "#/settings", class: r.screen === "settings" ? "on" : "", "aria-current": r.screen === "settings" ? "page" : null, text: "Settings" }),
     h("button", { class: "icon", title: "Read again", "aria-label": "Read again", onclick: () => { state.pulls.clear(); staleTime(); refresh(); if (["prs", "time"].includes(state.route.tab) || state.route.screen === "week") route(); }, text: "\u21bb" }));
-  const tabs = repo && h("div", { class: "tabs" }, ...TABS.map((t) => {
+  const tabs = repo && !hidden(repo) ? h("div", { class: "tabs" }, ...TABS.map((t) => {
     const on = t.id === r.tab || (t.also || []).includes(r.tab);
     return h("a", { href: projectHash(repo.full, t.id), class: on ? "on" : "", "aria-current": on ? "page" : null, text: t.label });
-  }));
+  })) : null;
   return h("nav", { "data-keep": "nav" }, top, tabs, progress());
 }
 
@@ -271,6 +281,8 @@ function progress() {
 function refreshNav() {
   const old = $app.querySelector("nav");
   if (old) patch(old, [...nav().childNodes]);
+  const pick = $app.querySelector("#new-project");           // the projects found since the form was drawn
+  if (pick && pick.options.length !== state.data?.repos.length && state.route.repo) pick.replaceChildren(...projectOptions(state.route.repo));
 }
 
 function banners() {
@@ -324,7 +336,13 @@ function route() {
       return route();
     }
   }
-  settings.project = r.repo;
+  if (repo.read !== false && hidden(repo) && r.tab !== "new" && !r.ticket) {
+    if (settings.project === r.repo) settings.project = "";
+    history.replaceState(null, "", "#/projects");
+    toast(`${repo.project} has no tickets, so it isn't shown.`);
+    return route();
+  }
+  if (!hidden(repo)) settings.project = r.repo;
   if (location.hash !== hashOf(r)) history.replaceState(null, "", hashOf(r));
   if (r.ticket) return renderTicket(repo, r.ticket);
   if (r.tab === "review") return renderDeck(repo, r.stage);
@@ -388,18 +406,20 @@ function renderSettings() {
 // ---------------------------------------------------------------- projects
 
 function renderProjects() {
-  const { repos } = state.data || { repos: [] };
-  if (!repos.length) {
+  const all = state.data ? state.data.repos : [], repos = showing();
+  if (!all.length) {
     if (state.loading) return render(h("p", { class: "muted center", text: "Looking for your projects\u2026" }));
     return render(h("p", { class: "center", text: "No repos with stand-up installed are visible to this token." }),
       h("p", { class: "muted center", text: "A repo shows here once it has .stand-up.yaml and the token can read it." }), tokenLine());
   }
-  renderList("projects", h("div", { class: "filters" }, h("h1", { text: "Projects" }), h("a", { class: "button", href: "#/week", text: "Whole week" })), h("div", { class: "projects", "data-keep": "list" }, ...repos.map((r) => {
+  renderList("projects", h("div", { class: "filters" }, h("h1", { text: "Projects" }), h("a", { class: "button", href: newHash(repoNamed(settings.project) ? settings.project : (repos[0] || all[0]).full), text: "New ticket" }),
+    h("a", { class: "button", href: "#/week", text: "Whole week" })), h("div", { class: "projects", "data-keep": "list" }, ...repos.map((r) => {
     const n = needs(r), reading = state.reading.has(r.full);
     const what = n == null || (reading && !n) ? (reading ? "Still reading" : "Not read") : reading ? soFar(r.full, n) : n ? `${n} need${n === 1 ? "s" : ""} you` : "Nothing needs you";
+    if (!n && !reading && unread(r.full)) return h("a", { class: "card", href: projectHash(r.full), "data-keep": r.full }, h("span", { class: "title", text: r.project }), h("span", { class: "warn small", text: "Couldn't be read" }));
     return h("a", { class: "card", href: projectHash(r.full), "data-keep": r.full }, h("span", { class: "title", text: r.project }),
       h("span", { class: n ? "chip ask" : "muted small", "aria-label": what, text: n == null || (reading && !n) ? "\u2013" : what }));
-  })), state.loading ? h("p", { class: "muted small", text: "Still reading\u2026" }) : tokenLine());
+  }), repos.length || state.loading ? null : h("p", { class: "muted", text: "No project has a ticket." })), state.loading ? h("p", { class: "muted small", text: "Still reading\u2026" }) : tokenLine());
 }
 
 function tokenLine() {
@@ -438,16 +458,26 @@ function renderTickets(repo) {
   const reading = state.reading.has(repo.full);
   renderList(`tickets ${repo.full}`, h("div", { class: "filters", "data-keep": "filters" }, h("a", { class: n ? "button primary" : "button", href: reviewHash(repo.full), "data-keep": "review", text: n ? `Review (${soFar(repo.full, n)})` : "Review" }),
       h("a", { class: "button", href: newHash(repo.full), "data-keep": "new", text: "New ticket" }), prSel),
+    all.length && !reading && unread(repo.full) ? h("p", { class: "warn small", "data-keep": "unread", text: "Some tickets couldn't be read. Try Read again." }) : null,
     all.length ? h("div", { class: "columns", "data-keep": "columns" }, ...cols)
-      : h("p", { class: "muted center", text: reading ? "Reading your tickets\u2026" : repo.read === false ? "This project couldn't be read. Try Read again." : "No tickets yet." }));
+      : h("p", { class: "muted center", text: reading ? "Reading your tickets\u2026" : repo.read === false || unread(repo.full) ? "This project couldn't be read. Try Read again." : "No tickets yet." }));
 }
 
 // ---------------------------------------------------------------- a new ticket
+
+/** Every project, also those without tickets: this is where they get their first. */
+const projectOptions = (full) => state.data.repos.map((r) => h("option", { value: r.full, text: r.project, selected: r.full === full }));
 
 /** The form for a new ticket. What is typed is kept on the device until it is saved. */
 function renderNew(repo) {
   const d = drafts.get(repo.full);
   const busy = () => state.adding.has(repo.full);
+  const project = h("select", { id: "new-project" }, ...projectOptions(repo.full));
+  project.addEventListener("change", () => {                // what is typed goes along, unless something is waiting there
+    const to = drafts.get(project.value);
+    if ((d.title || d.details) && !d.name && !to.title && !to.details) { drafts.set(project.value, { ...d }); drafts.clear(repo.full); }
+    location.hash = newHash(project.value);
+  });
   const title = h("input", { id: "new-title", maxlength: 140, autocomplete: "off", value: d.title });
   const details = h("textarea", { id: "new-details", rows: 6 });
   details.value = d.details;
@@ -458,7 +488,7 @@ function renderNew(repo) {
   const add = h("button", { class: "primary", id: "new-add" });
   const clear = h("button", { text: "Clear" });
   const look = () => {
-    for (const x of [title, details, priority, mine].filter(Boolean)) x.disabled = busy();
+    for (const x of [project, title, details, priority, mine].filter(Boolean)) x.disabled = busy();
     what.textContent = state.offline ? "Offline: it can be added once GitHub can be reached. What you type is kept."
       : mine && mine.checked ? "It's yours: it goes on My list, Claude does nothing with it, and Done deletes it. Whoever can read this repo can read it too."
         : "It starts in Triage. Claude writes its draft proposal at the next stand-up.";
@@ -493,8 +523,8 @@ function renderNew(repo) {
     }
   });
   look();
-  render(h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), h("h1", { text: "New ticket" }),
-    h("div", { class: "form", "data-offline": String(state.offline) }, h("label", { for: "new-title", text: "Title" }), title, h("label", { for: "new-details", text: "Details" }), details,
+  render(hidden(repo) ? h("a", { href: "#/projects", class: "back", text: "\u2190 Projects" }) : h("a", { href: projectHash(repo.full), class: "back", text: "\u2190 Tickets" }), h("h1", { text: "New ticket" }),
+    h("div", { class: "form", "data-offline": String(state.offline) }, h("label", { for: "new-project", text: "Project" }), project, h("label", { for: "new-title", text: "Title" }), title, h("label", { for: "new-details", text: "Details" }), details,
       h("label", { for: "new-priority", text: "Priority" }), priority,
       mine ? h("label", { class: "check" }, mine, "Something for me to do: put it on My list") : null,
       what,
@@ -603,7 +633,8 @@ function timesheet(repos, whole) {
   const move = (n) => { state.week = addDays(sunday, n); route(); };
   const title = `${sunday.toLocaleDateString([], { day: "numeric", month: "short" })} to ${saturday.toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" })}`;
   const isNow = +sunday === +now;
-  const missing = parts.flatMap(({ repo, e }) => Object.entries(notLogged((e.weeks[key] || {}).log, sunday)).map(([d, at]) => ({ repo, day: d, at })));
+  const quiet = (repo, e) => whole && hidden(repo) && !((e.weeks[key] || {}).rows || []).length;      // no tickets and no time: nothing to say about it
+  const missing = parts.filter(({ repo, e }) => !quiet(repo, e)).flatMap(({ repo, e }) => Object.entries(notLogged((e.weeks[key] || {}).log, sunday)).map(([d, at]) => ({ repo, day: d, at })));
   const days = byDay(rows, missing.map((m) => m.day));
   render(
     h("h1", { text: whole ? "Whole week" : "Timesheet" }),
@@ -713,7 +744,8 @@ async function performRemove(t) {
   state.gone.set(id(t), Date.now());
   state.data.tickets = state.data.tickets.filter((x) => id(x) !== id(t));
   remember();
-  state.route.screen === "projects" ? route() : refreshNav();
+  const repo = repoNamed(t.repo);
+  state.route.screen === "projects" || (repo && hidden(repo) && state.route.repo === t.repo && !state.route.ticket) ? route() : refreshNav();
   return true;
 }
 
@@ -1222,5 +1254,5 @@ if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js").ca
 const snap = loadSnapshot();
 if (settings.token) state.gh = new GitHub(settings.token, { blobCache: blobs });
 // The last read isn't shown: it may be out of date. Only the projects' names are, until GitHub has said what changed.
-if (snap && settings.token) state.data = { repos: snap.repos.map((r) => ({ ...r, read: false })), tickets: [], errors: [], at: snap.at };
+if (snap && settings.token) state.data = { repos: snap.repos.map((r) => ({ ...r, read: false, empty: r.read !== false && isEmpty(snap, r.full) })), tickets: [], errors: [], at: snap.at };
 if (settings.token) refresh(); else route();
